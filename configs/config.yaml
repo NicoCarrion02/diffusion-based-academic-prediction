@@ -15,6 +15,8 @@ data:
   train_parquet: "data/processed/train.parquet"
   test_parquet: "data/processed/test.parquet"
   train_balanced_parquet: "data/processed/train_balanced_tabrep.parquet"
+  train_balanced_smote_parquet: "data/processed/train_balanced_smote.parquet"
+  train_balanced_ctgan_parquet: "data/processed/train_balanced_ctgan.parquet"
   cv_cache_dir: "data/processed/cv_cache"
 
 scope:
