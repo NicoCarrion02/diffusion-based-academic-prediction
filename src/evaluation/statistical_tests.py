@@ -198,6 +198,21 @@ def _exact_mcnemar_pvalue(correct_bal: np.ndarray, correct_unbal: np.ndarray) ->
     return b, c, p_val
 
 
+def _wilcoxon_paired_loss_test(errors_b: np.ndarray, errors_a: np.ndarray) -> Tuple[float, float]:
+    """
+    Two-sided paired Wilcoxon signed-rank test on independent per-student continuous prediction losses
+    (e.g., per-student Brier squared error e_i = (y_i - p_hat_i)^2).
+    """
+    diffs = np.asarray(errors_b, dtype=np.float64) - np.asarray(errors_a, dtype=np.float64)
+    if len(diffs) == 0 or np.allclose(diffs, 0.0):
+        return 0.0, 1.0
+    try:
+        res = stats.wilcoxon(errors_b, errors_a, zero_method="wilcox", alternative="two-sided")
+        return float(res.statistic), float(res.pvalue)
+    except Exception:
+        return float("nan"), float("nan")
+
+
 def compute_holdout_statistical_tests(
     y_true: np.ndarray,
     probs_unbal: np.ndarray,
@@ -208,6 +223,8 @@ def compute_holdout_statistical_tests(
     n_bootstrap: int = 2000,
     random_state: int = 42,
     output_path: Optional[str] = None,
+    regime_a_name: str = "Unbalanced",
+    regime_b_name: str = "TabRep Balanced",
 ) -> pd.DataFrame:
     """
     Independent-sample statistical inference on the held-out test set:
@@ -216,6 +233,8 @@ def compute_holdout_statistical_tests(
     2. Exact McNemar binomial test paired strictly with the binary correctness metric it evaluates:
        - Class 1 subset (N_1 = 802) on 'Recall (High Performing)' (minority sensitivity).
        - Full test set (N = 2,423) on 'Overall Accuracy' (overall classification correctness).
+    3. Paired two-sided Wilcoxon signed-rank test on independent student-level squared error
+       (y_i - p_hat_i)^2 across both the full test set (N = 2,423) and minority Class 1 subset (N_1 = 802).
     """
     y_arr = np.asarray(y_true, dtype=int)
     pu_arr = np.asarray(probs_unbal, dtype=np.float64)
@@ -260,6 +279,12 @@ def compute_holdout_statistical_tests(
     corr_b_c1 = (hb_arr[idx_1] == 1)
     mc_b_c1, mc_c_c1, mc_p_c1 = _exact_mcnemar_pvalue(corr_b_c1, corr_u_c1)
 
+    # Paired Wilcoxon signed-rank tests on student-level Brier squared errors (y_i - p_i)^2
+    brier_u_all = (y_arr - pu_arr) ** 2
+    brier_b_all = (y_arr - pb_arr) ** 2
+    w_stat_all, w_p_all = _wilcoxon_paired_loss_test(brier_b_all, brier_u_all)
+    w_stat_c1, w_p_c1 = _wilcoxon_paired_loss_test(brier_b_all[idx_1], brier_u_all[idx_1])
+
     rows = []
     for m in metric_fns:
         d_arr = boot_diffs[m]
@@ -271,18 +296,28 @@ def compute_holdout_statistical_tests(
         if m == "Recall (High Performing)":
             mc_b, mc_c, mc_p = mc_b_c1, mc_c_c1, mc_p_c1
             mc_scope = f"Class 1 subset (N={n1}) — Minority Recall"
+            w_stat, w_p = w_stat_c1, w_p_c1
+            w_scope = f"Class 1 subset (N={n1}) — Paired Brier/Prob Shift"
         elif m == "Overall Accuracy":
             mc_b, mc_c, mc_p = mc_b_all, mc_c_all, mc_p_all
             mc_scope = f"Full test set (N={n0 + n1}) — Overall Accuracy"
+            w_stat, w_p = w_stat_all, w_p_all
+            w_scope = f"Full test set (N={n0 + n1}) — Paired Student Brier Error"
         elif m in ("F1 (High Performing)", "Balanced Accuracy"):
             mc_b, mc_c, mc_p = np.nan, np.nan, np.nan
             mc_scope = "Composite metric (Bootstrap CI)"
+            w_stat, w_p = w_stat_all, w_p_all
+            w_scope = f"Full test set (N={n0 + n1}) — Paired Student Brier Error"
         else:
             mc_b, mc_c, mc_p = np.nan, np.nan, np.nan
             mc_scope = "Threshold-free curve metric (Bootstrap CI)"
+            w_stat, w_p = w_stat_all, w_p_all
+            w_scope = f"Full test set (N={n0 + n1}) — Paired Student Brier Error"
 
         rows.append({
             "model": model_name,
+            "regime_a": regime_a_name,
+            "regime_b": regime_b_name,
             "metric": m,
             "n_test": int(n0 + n1),
             "unbalanced": point_u[m],
@@ -295,6 +330,9 @@ def compute_holdout_statistical_tests(
             "mcnemar_unbal_only_correct": mc_c,
             "mcnemar_exact_pvalue": mc_p,
             "mcnemar_scope": mc_scope,
+            "wilcoxon_statistic": w_stat,
+            "wilcoxon_pvalue": w_p,
+            "wilcoxon_scope": w_scope,
         })
 
     out_df = pd.DataFrame(rows)
