@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from imblearn.over_sampling import SMOTENC  # noqa: F401  # pre-import before heavy matplotlib/shap DLL loading on Windows
 
 from run import build_arg_parser
 from src.data.metadata_explorer import PISAMetadataExplorer
@@ -466,13 +467,24 @@ def test_statistical_tests_nadeau_bengio_and_holdout(synthetic_pisa_data):
         output_path=None,
     )
     assert len(ht_df) == 6
-    assert {"bootstrap_ci95_low", "bootstrap_ci95_high", "mcnemar_exact_pvalue"}.issubset(ht_df.columns)
+    assert {
+        "bootstrap_ci95_low",
+        "bootstrap_ci95_high",
+        "mcnemar_exact_pvalue",
+        "wilcoxon_statistic",
+        "wilcoxon_pvalue",
+        "wilcoxon_scope",
+    }.issubset(ht_df.columns)
     acc_row = ht_df[ht_df["metric"] == "Overall Accuracy"].iloc[0]
     rec_row = ht_df[ht_df["metric"] == "Recall (High Performing)"].iloc[0]
     f1_row = ht_df[ht_df["metric"] == "F1 (High Performing)"].iloc[0]
     assert "Overall Accuracy" in acc_row["mcnemar_scope"]
     assert "Minority Recall" in rec_row["mcnemar_scope"]
     assert np.isnan(f1_row["mcnemar_exact_pvalue"])
+    assert 0.0 <= acc_row["wilcoxon_pvalue"] <= 1.0
+    assert 0.0 <= rec_row["wilcoxon_pvalue"] <= 1.0
+    assert "Class 1 subset" in rec_row["wilcoxon_scope"]
+    assert "Full test set" in acc_row["wilcoxon_scope"]
 
     # 3. Verify paired CV statistical inference table helper
     cv_table = compute_paired_cv_inference_table(
@@ -646,3 +658,49 @@ def test_plotting_unique_colors_and_dynamic_baseline(tmp_path, monkeypatch):
 
     baseline_line = pr_ax.get_lines()[6]
     assert f"({np.mean(y_true) * 100:.1f}%)" in baseline_line.get_label()
+
+
+def test_smote_nc_and_ctgan_baseline_balancers(synthetic_pisa_data, metadata_explorer):
+    from src.models.diffusion.balancer import DatasetBalancer
+
+    df = synthetic_pisa_data.copy()
+    # Ensure clear minority imbalance (Class 0 > Class 1)
+    rng = np.random.RandomState(42)
+    df["target"] = np.array([0] * 105 + [1] * 45)
+    df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
+    reg = categorize_pisa_features(df.drop(columns=["target"]), metadata_explorer)
+
+    # 1. SMOTENC on mixed nominal + numerical features
+    smote_bal = DatasetBalancer(strategy="smote_nc", k_neighbors=3, random_state=42)
+    df_smote = smote_bal.balance_training_data(
+        train_df=df,
+        target_col="target",
+        output_path=None,
+        categorization=reg,
+        save_diagnostics=False,
+    )
+    assert int((df_smote["target"] == 0).sum()) == 105
+    assert int((df_smote["target"] == 1).sum()) == 105
+    assert int((df_smote["is_synthetic"] == 1).sum()) == 60
+    assert df_smote.isnull().sum().sum() == 0
+
+    # 2. SDV CTGANSynthesizer on minority class (mini 2 epochs on CPU for fast test)
+    ctgan_bal = DatasetBalancer(
+        strategy="ctgan",
+        epochs=2,
+        batch_size=30,
+        pac=5,
+        enable_gpu=False,
+        random_state=42,
+    )
+    df_ctgan = ctgan_bal.balance_training_data(
+        train_df=df,
+        target_col="target",
+        output_path=None,
+        categorization=reg,
+        save_diagnostics=False,
+    )
+    assert int((df_ctgan["target"] == 0).sum()) == 105
+    assert int((df_ctgan["target"] == 1).sum()) == 105
+    assert int((df_ctgan["is_synthetic"] == 1).sum()) == 60
+    assert df_ctgan.isnull().sum().sum() == 0
