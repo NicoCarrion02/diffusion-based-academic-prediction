@@ -42,6 +42,11 @@ class DatasetBalancer:
         solver: str = "heun",
         device: Optional[str] = None,
         random_state: int = 42,
+        k_neighbors: int = 5,
+        generator_lr: float = 2e-4,
+        discriminator_lr: float = 2e-4,
+        pac: int = 10,
+        enable_gpu: bool = True,
     ):
         self.strategy = strategy.lower()
         self.epochs = epochs
@@ -60,6 +65,11 @@ class DatasetBalancer:
         self.solver = solver
         self.device = device
         self.random_state = random_state
+        self.k_neighbors = int(k_neighbors)
+        self.generator_lr = float(generator_lr)
+        self.discriminator_lr = float(discriminator_lr)
+        self.pac = int(pac)
+        self.enable_gpu = bool(enable_gpu)
         self.diffusion_model_: Optional[TabRepDiffusionModel] = None
 
     def balance_training_data(
@@ -158,6 +168,138 @@ class DatasetBalancer:
             )
 
             assert_synthetic_validity(minority_features, synthetic_samples)
+
+            synthetic_samples[target_col] = 1
+            synthetic_samples["is_synthetic"] = 1
+
+            train_df_real = train_df.copy()
+            train_df_real["is_synthetic"] = 0
+
+            balanced_df = pd.concat([train_df_real, synthetic_samples], axis=0, ignore_index=True)
+            balanced_df = balanced_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
+
+        elif self.strategy in ("smote", "smote_nc"):
+            import numpy as np
+            from imblearn.over_sampling import SMOTE, SMOTENC
+
+            X_raw = train_df.drop(columns=[target_col]).copy()
+            y_raw = train_df[target_col].astype(int).copy()
+            if categorization is not None:
+                resolved_cats = [c for c in categorization.nominal_cols if c in X_raw.columns]
+            elif cat_cols is not None:
+                resolved_cats = [c for c in cat_cols if c in X_raw.columns]
+            else:
+                resolved_cats = [c for c in X_raw.columns if not np.issubdtype(X_raw[c].dtype, np.number)]
+
+            cat_indices = [X_raw.columns.get_loc(c) for c in resolved_cats]
+            effective_k = min(self.k_neighbors, max(1, n_1 - 1))
+
+            if cat_indices:
+                logger.info(
+                    f"Applying SMOTENC (k_neighbors={effective_k}, {len(cat_indices)} nominal cols, "
+                    f"{X_raw.shape[1] - len(cat_indices)} numerical cols) to synthesize +{deficit} Class 1 samples..."
+                )
+                for c in resolved_cats:
+                    X_raw[c] = X_raw[c].astype(str)
+                sampler = SMOTENC(
+                    categorical_features=cat_indices,
+                    sampling_strategy="auto",
+                    k_neighbors=effective_k,
+                    random_state=self.random_state,
+                )
+            else:
+                logger.info(f"Applying SMOTE (k_neighbors={effective_k}) to synthesize +{deficit} Class 1 samples...")
+                sampler = SMOTE(
+                    sampling_strategy="auto",
+                    k_neighbors=effective_k,
+                    random_state=self.random_state,
+                )
+
+            X_res, y_res = sampler.fit_resample(X_raw, y_raw)
+            X_res_df = pd.DataFrame(X_res, columns=X_raw.columns)
+            for c in resolved_cats:
+                X_res_df[c] = X_res_df[c].astype(str)
+            for c in X_raw.columns:
+                if c not in resolved_cats:
+                    X_res_df[c] = pd.to_numeric(X_res_df[c], errors="coerce")
+
+            n_real = len(train_df)
+            X_res_df[target_col] = np.asarray(y_res, dtype=int)
+            is_syn = np.zeros(len(X_res_df), dtype=int)
+            is_syn[n_real:] = 1
+            X_res_df["is_synthetic"] = is_syn
+            balanced_df = X_res_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
+
+        elif self.strategy == "ctgan":
+            import numpy as np
+            import random as _py_random
+            import torch
+            from sdv.metadata import Metadata
+            from sdv.single_table import CTGANSynthesizer
+
+            _py_random.seed(self.random_state)
+            np.random.seed(self.random_state)
+            torch.manual_seed(self.random_state)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(self.random_state)
+
+            minority_features = train_df[train_df[target_col] == 1].drop(columns=[target_col]).copy()
+            if categorization is not None:
+                resolved_cats = [c for c in categorization.nominal_cols if c in minority_features.columns]
+            elif cat_cols is not None:
+                resolved_cats = [c for c in cat_cols if c in minority_features.columns]
+            else:
+                resolved_cats = [
+                    c for c in minority_features.columns
+                    if not np.issubdtype(minority_features[c].dtype, np.number)
+                ]
+
+            columns_meta = {}
+            for c in minority_features.columns:
+                if c in resolved_cats:
+                    minority_features[c] = minority_features[c].astype(str)
+                    columns_meta[c] = {"sdtype": "categorical"}
+                else:
+                    columns_meta[c] = {"sdtype": "numerical"}
+
+            metadata = Metadata.load_from_dict({
+                "METADATA_SPEC_VERSION": "V1",
+                "tables": {"pisa_minority": {"columns": columns_meta}},
+            })
+
+            # Ensure batch_size is divisible by pac and <= len(minority_features)
+            eff_pac = min(self.pac, max(1, len(minority_features)))
+            raw_bs = min(self.batch_size, len(minority_features))
+            eff_bs = max(eff_pac, (raw_bs // eff_pac) * eff_pac)
+            use_cuda = bool(self.enable_gpu and torch.cuda.is_available())
+
+            logger.info(
+                f"Training SDV CTGANSynthesizer on minority Class 1 (N={n_1}, epochs={self.epochs}, "
+                f"batch_size={eff_bs}, pac={eff_pac}, enable_gpu={use_cuda}) to synthesize +{deficit} samples..."
+            )
+            synthesizer = CTGANSynthesizer(
+                metadata=metadata,
+                epochs=self.epochs,
+                batch_size=eff_bs,
+                generator_lr=self.generator_lr,
+                discriminator_lr=self.discriminator_lr,
+                pac=eff_pac,
+                enable_gpu=use_cuda,
+                verbose=False,
+            )
+            # SDV 2.x expects {table_name: DataFrame}; handle SDV 1.x DataFrame fallback cleanly
+            try:
+                synthesizer.fit({"pisa_minority": minority_features})
+            except Exception:
+                synthesizer.fit(minority_features)
+            raw_sampled = synthesizer.sample(num_rows=deficit)
+            if isinstance(raw_sampled, dict):
+                synthetic_samples = next(iter(raw_sampled.values()))
+            else:
+                synthetic_samples = raw_sampled
+            synthetic_samples = synthetic_samples[minority_features.columns].copy()
+            for c in resolved_cats:
+                synthetic_samples[c] = synthetic_samples[c].astype(str)
 
             synthetic_samples[target_col] = 1
             synthetic_samples["is_synthetic"] = 1
