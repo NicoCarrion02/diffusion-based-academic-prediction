@@ -19,6 +19,18 @@ diffusion:
     timesteps: 50
     solver: "heun"                # Second-order midpoint/Heun ODE integrator
 
+baseline_oversamplers:
+  enabled: true                   # Holdout benchmark table comparison ONLY (no fidelity/ROC/PR/CM/SHAP clutter)
+  smote_nc:
+    k_neighbors: 5
+  ctgan:
+    epochs: 300
+    batch_size: 500
+    generator_lr: 0.0002
+    discriminator_lr: 0.0002
+    pac: 10
+    cuda: true
+
 classifiers:
   random_forest:
     n_estimators: 300
