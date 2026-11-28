@@ -90,6 +90,8 @@ MODEL_DISPLAY_NAMES: Dict[str, str] = {
 REGIME_DISPLAY_NAMES: Dict[str, str] = {
     "unbalanced": "Unbalanced",
     "balanced": "TabRep Balanced",
+    "smote_nc": "SMOTE-NC Balanced",
+    "ctgan": "CTGAN Balanced",
 }
 
 STAT_METRIC_LABELS: Dict[str, str] = {
