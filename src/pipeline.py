@@ -6,13 +6,15 @@ under a leakage-free Nested Cross-Validation protocol.
 All steps are idempotent unless `force=True` (or explicit CLI selection overrides) are passed.
 """
 
+import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import yaml
+from sklearn.model_selection import StratifiedShuffleSplit
 
 from src.data.converter import convert_sas_to_parquet
 from src.data.downloader import ensure_raw_dataset
@@ -500,34 +502,47 @@ class MasterPipeline:
                 trained_objects[(m_key, reg_key)] = clf_obj
                 preds_store[(m_key, reg_key)] = (y_pred, y_prob)
 
+        # Classic oversampling baselines (SMOTE-NC & CTGAN) strictly for holdout Table I
+        # and pairwise statistical tests (never added to ROC/PR, CM, fidelity, or SHAP plots)
+        base_os_cfg = self.model_cfg.get("baseline_oversamplers", {})
+        if (
+            bool(base_os_cfg.get("enabled", True))
+            and "balanced" in active_regimes
+            and resolved_mode == "auto"
+        ):
+            baseline_rows, baseline_preds = self._evaluate_baseline_oversamplers_holdout(
+                train_df=train_df,
+                X_train_unbal=X_train_unbal,
+                y_train_unbal=y_train_unbal,
+                X_test_enc=X_test_enc,
+                y_test=y_test,
+                feature_order=feature_order,
+                cat_reg=cat_reg,
+                encoder_real=encoder_real,
+                holdout_models=holdout_models,
+                classifier_cfgs=classifier_cfgs,
+                tuner=tuner,
+                resolved_mode=resolved_mode,
+                table_dir=table_dir,
+                seed=seed,
+                force=force,
+            )
+            results.extend(baseline_rows)
+            preds_store.update(baseline_preds)
+
         res_df = format_metrics_table(results, output_path=str(bench_csv))
 
         # ------------------------------------------------------------------
         # Stage 6C: Independent Vaulted Test-Set Statistical Inference
+        # (Exact McNemar + Paired Stratified Bootstrap + Paired Wilcoxon)
         # ------------------------------------------------------------------
-        if "unbalanced" in active_regimes and "balanced" in active_regimes:
-            holdout_stat_frames: List[pd.DataFrame] = []
-            for m_key in holdout_models:
-                if (m_key, "unbalanced") in preds_store and (m_key, "balanced") in preds_store:
-                    pred_u, prob_u = preds_store[(m_key, "unbalanced")]
-                    pred_b, prob_b = preds_store[(m_key, "balanced")]
-                    df_ht = compute_holdout_statistical_tests(
-                        y_true=y_test.values,
-                        probs_unbal=prob_u,
-                        preds_unbal=pred_u,
-                        probs_bal=prob_b,
-                        preds_bal=pred_b,
-                        model_name=MODEL_DISPLAY_NAMES[m_key],
-                        n_bootstrap=2000,
-                        random_state=seed,
-                        output_path=None,
-                    )
-                    holdout_stat_frames.append(df_ht)
-            if holdout_stat_frames:
-                holdout_stat_df = pd.concat(holdout_stat_frames, ignore_index=True)
-                holdout_stat_path = table_dir / "holdout_statistical_tests.csv"
-                holdout_stat_df.to_csv(holdout_stat_path, index=False)
-                logger.info(f"Saved held-out Exact McNemar & Bootstrap CI table to: {holdout_stat_path}")
+        self._save_holdout_statistical_tables(
+            y_test=y_test,
+            holdout_models=holdout_models,
+            preds_store=preds_store,
+            table_dir=table_dir,
+            seed=seed,
+        )
 
         # ------------------------------------------------------------------
         # Stage 6D: Figures & Champion Tree SHAP Explainability
@@ -540,7 +555,11 @@ class MasterPipeline:
         if rf_importances is not None:
             plot_feature_importances(rf_importances, top_n=20, output_path=str(fig_dir / "feature_importance.png"))
 
-        logger.info("--- Stage 6E: SHAP Explainability on CV-Selected Tree Model ---")
+        logger.info(
+            "--- Stage 6E: Exact TreeExplainer SHAP on Nested-CV Champion Tree Model --- "
+            "(Note: TabPFNv3 is a zero-shot Transformer evaluated on holdout without Nested CV tuning "
+            "and is incompatible with exact polynomial-time TreeExplainer SHAP.)"
+        )
         try:
             shap_target_key = None
             for _, r in selection_df.iterrows():
@@ -561,8 +580,8 @@ class MasterPipeline:
                     shap_values, y_test.values, shap_prob, output_dir=str(fig_dir), max_display=12
                 )
                 logger.info(
-                    f"Saved complete SHAP figures for {MODEL_DISPLAY_NAMES[shap_target_key[0]]} "
-                    f"({REGIME_DISPLAY_NAMES[shap_target_key[1]]})."
+                    f"Saved complete SHAP figures for Nested-CV Tree Champion "
+                    f"{MODEL_DISPLAY_NAMES[shap_target_key[0]]} ({REGIME_DISPLAY_NAMES[shap_target_key[1]]})."
                 )
             else:
                 logger.info("Skipping TreeExplainer SHAP plots (no tree-based model active in current selection).")
@@ -572,5 +591,446 @@ class MasterPipeline:
         logger.info(
             f"Benchmark complete. Nested CV Champion: {champion_info['candidate']} "
             f"({champion_info['primary_metric']}={champion_info['nested_outer_mean_primary']:.4f})."
+        )
+        return res_df
+
+    def _build_baseline_balancer(self, strategy: str, seed: int) -> DatasetBalancer:
+        """Instantiate DatasetBalancer configured for 'smote_nc' or 'ctgan'."""
+        base_os_cfg = self.model_cfg.get("baseline_oversamplers", {})
+        use_gpu = bool(self.config["execution"].get("use_gpu", True))
+        if strategy == "smote_nc":
+            sm_cfg = base_os_cfg.get("smote_nc", {})
+            return DatasetBalancer(
+                strategy="smote_nc",
+                k_neighbors=int(sm_cfg.get("k_neighbors", 5)),
+                random_state=seed,
+            )
+        if strategy == "ctgan":
+            ct_cfg = base_os_cfg.get("ctgan", {})
+            return DatasetBalancer(
+                strategy="ctgan",
+                epochs=int(ct_cfg.get("epochs", 300)),
+                batch_size=int(ct_cfg.get("batch_size", 500)),
+                generator_lr=float(ct_cfg.get("generator_lr", 2e-4)),
+                discriminator_lr=float(ct_cfg.get("discriminator_lr", 2e-4)),
+                pac=int(ct_cfg.get("pac", 10)),
+                enable_gpu=bool(ct_cfg.get("cuda", True) and use_gpu),
+                random_state=seed,
+            )
+        raise ValueError(f"Unsupported baseline oversampler strategy: {strategy}")
+
+    def _tune_on_inner_holdout_split(
+        self,
+        train_df: pd.DataFrame,
+        strategy: str,
+        cat_reg: Any,
+        tuner: NestedModelTunerSelector,
+        seed: int,
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        Leakage-free inner 80/20 stratified tuning strictly inside `train_selected.parquet`
+        for classic oversampling baselines (SMOTE-NC / CTGAN).
+        Fits oversampler and real-cohort FeatureEncoderScaler strictly on the 80% inner training rows.
+        """
+        from src.evaluation.tuning import SplitArtifact
+
+        enc_cfg = self.feat_cfg["encoding"]
+        prep_cfg = self.feat_cfg["preprocessing"]
+        tune_cfg = self.model_cfg.get("tuning", {})
+        inner_val_ratio = float(tune_cfg.get("inner_val_ratio", 0.20))
+
+        X_all = train_df.drop(columns=["target"]).reset_index(drop=True)
+        y_all = train_df["target"].astype(int).reset_index(drop=True)
+
+        sss = StratifiedShuffleSplit(n_splits=1, test_size=inner_val_ratio, random_state=seed)
+        in_tr_idx, in_val_idx = next(sss.split(X_all, y_all))
+
+        inner_tr_df = train_df.iloc[in_tr_idx].reset_index(drop=True)
+        X_in_tr_real = inner_tr_df.drop(columns=["target"])
+        y_in_tr_real = inner_tr_df["target"].astype(int)
+        X_in_val = X_all.iloc[in_val_idx].reset_index(drop=True)
+        y_in_val = y_all.iloc[in_val_idx].reset_index(drop=True)
+
+        inner_balancer = self._build_baseline_balancer(strategy=strategy, seed=seed + 101)
+        inner_bal_df = inner_balancer.balance_training_data(
+            train_df=inner_tr_df,
+            target_col="target",
+            output_path=None,
+            force=True,
+            categorization=cat_reg,
+            save_diagnostics=False,
+        )
+        drop_cols = [c for c in ["target", "is_synthetic"] if c in inner_bal_df.columns]
+        X_in_bal = inner_bal_df.drop(columns=drop_cols)[list(X_in_tr_real.columns)]
+        y_in_bal = inner_bal_df["target"].astype(int)
+
+        enc_inner = FeatureEncoderScaler(
+            categorical_strategy=enc_cfg["categorical_strategy"],
+            scaler_type=prep_cfg["scaler"],
+            target_encoder_smoothing=enc_cfg["target_encoder_smoothing"],
+            categorization=cat_reg,
+        )
+        X_in_real_enc = enc_inner.fit_transform(X_in_tr_real, y_in_tr_real)
+        X_in_bal_enc = enc_inner.transform(X_in_bal)
+        X_in_val_enc = enc_inner.transform(X_in_val)
+
+        split_art = SplitArtifact(
+            split_id=f"holdout_inner_{strategy}",
+            X_tr_unbal=X_in_real_enc,
+            y_tr_unbal=y_in_tr_real,
+            X_tr_bal=X_in_bal_enc,
+            y_tr_bal=y_in_bal,
+            X_val=X_in_val_enc,
+            y_val=y_in_val,
+            selected_features=list(X_in_tr_real.columns),
+            n_nominal=len(enc_inner.nominal_cols_),
+            n_numerical=len(enc_inner.numerical_cols_),
+        )
+
+        tuned_map: Dict[str, Dict[str, Any]] = {}
+        for m_key in ("random_forest", "xgboost"):
+            best_params, best_score, n_trials_run = tuner._optimize_on_inner_splits(
+                model_name=m_key,
+                regime="balanced",
+                inner_splits=[split_art],
+                study_seed=seed + (31 if strategy == "smote_nc" else 67),
+            )
+            tuned_map[m_key] = {
+                "best_params": best_params,
+                "inner_val_primary_score": best_score,
+                "n_trials": n_trials_run,
+            }
+            logger.info(
+                f"[Inner Holdout Tuning | {REGIME_DISPLAY_NAMES[strategy]} | {MODEL_DISPLAY_NAMES[m_key]}] "
+                f"best {tuner.primary_metric}={best_score:.4f} ({n_trials_run} trials): {best_params}"
+            )
+        return tuned_map
+
+    def _evaluate_baseline_oversamplers_holdout(
+        self,
+        train_df: pd.DataFrame,
+        X_train_unbal: pd.DataFrame,
+        y_train_unbal: pd.Series,
+        X_test_enc: pd.DataFrame,
+        y_test: pd.Series,
+        feature_order: List[str],
+        cat_reg: Any,
+        encoder_real: FeatureEncoderScaler,
+        holdout_models: List[str],
+        classifier_cfgs: Dict[str, Dict[str, Any]],
+        tuner: NestedModelTunerSelector,
+        resolved_mode: str,
+        table_dir: Path,
+        seed: int,
+        force: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], Dict[tuple, tuple]]:
+        """
+        Generate/load SMOTE-NC and CTGAN balanced training splits strictly from `train_selected.parquet`,
+        tune RF/XGB via leakage-free inner 80/20 split inside `train_selected.parquet`, refit on 100%
+        balanced training data encoded via `encoder_real`, and evaluate ONCE on vaulted `test_selected.parquet`.
+        """
+        cfg_d = self.config["data"]
+        baseline_paths = {
+            "smote_nc": cfg_d.get("train_balanced_smote_parquet", "data/processed/train_balanced_smote.parquet"),
+            "ctgan": cfg_d.get("train_balanced_ctgan_parquet", "data/processed/train_balanced_ctgan.parquet"),
+        }
+
+        baseline_hp_path = table_dir / "baseline_oversampler_hyperparameters.json"
+        if not force and baseline_hp_path.exists():
+            with open(baseline_hp_path, "r", encoding="utf-8") as f:
+                saved_hp = json.load(f)
+        else:
+            saved_hp = {}
+
+        rows: List[Dict[str, Any]] = []
+        preds_map: Dict[tuple, tuple] = {}
+
+        for strat_key, out_path in baseline_paths.items():
+            logger.info(f"=== Holdout Classic Baseline Regime: {REGIME_DISPLAY_NAMES[strat_key]} ===")
+            balancer = self._build_baseline_balancer(strategy=strat_key, seed=seed)
+            bal_df = balancer.balance_training_data(
+                train_df=train_df,
+                target_col="target",
+                output_path=out_path,
+                force=force,
+                categorization=cat_reg,
+                save_diagnostics=False,
+            )
+
+            drop_cols = [c for c in ["target", "is_synthetic"] if c in bal_df.columns]
+            X_bal_raw = bal_df.drop(columns=drop_cols)[feature_order]
+            y_bal = bal_df["target"].astype(int)
+            X_bal_enc = encoder_real.transform(X_bal_raw)
+
+            if strat_key not in saved_hp or force:
+                saved_hp[strat_key] = self._tune_on_inner_holdout_split(
+                    train_df=train_df,
+                    strategy=strat_key,
+                    cat_reg=cat_reg,
+                    tuner=tuner,
+                    seed=seed,
+                )
+
+            for m_key in holdout_models:
+                base_cfg = dict(classifier_cfgs.get(m_key, {}))
+                tuned_info = saved_hp.get(strat_key, {}).get(m_key, {})
+                tuned_params = tuned_info.get("best_params", {}) if isinstance(tuned_info, dict) else {}
+                fit_params = dict(base_cfg)
+                fit_params.update(tuned_params)
+                fit_params["random_state"] = seed
+
+                disp_name = f"{MODEL_DISPLAY_NAMES[m_key]} ({REGIME_DISPLAY_NAMES[strat_key]})"
+                logger.info(f"--- Holdout Baseline Refit & Vaulted Test Eval: {disp_name} ---")
+
+                if m_key == "random_forest":
+                    clf_obj, y_pred, y_prob, _ = train_random_forest(
+                        X_train=X_bal_enc, y_train=y_bal, X_test=X_test_enc, **fit_params
+                    )
+                elif m_key == "xgboost":
+                    clf_obj, y_pred, y_prob = train_xgboost(
+                        X_train=X_bal_enc, y_train=y_bal, X_test=X_test_enc, **fit_params
+                    )
+                elif m_key == "tabpfn":
+                    clf_obj, y_pred, y_prob = train_tabpfn(
+                        X_train=X_bal_enc, y_train=y_bal, X_test=X_test_enc, **fit_params
+                    )
+                else:
+                    continue
+
+                if clf_obj is None or y_pred is None or y_prob is None:
+                    continue
+
+                m_row = evaluate_predictions(y_test.values, y_pred, y_prob, model_name=disp_name)
+                m_row["selection_mode"] = resolved_mode
+                m_row["tuning_source"] = "inner_holdout_tpe" if tuned_params else "config_default"
+                m_row["is_cv_selected_champion"] = False
+                rows.append(m_row)
+                preds_map[(m_key, strat_key)] = (y_pred, y_prob)
+
+        table_dir.mkdir(parents=True, exist_ok=True)
+        with open(baseline_hp_path, "w", encoding="utf-8") as f:
+            json.dump(saved_hp, f, indent=2, default=str)
+        logger.info(f"Saved baseline oversampler hyperparameters to: {baseline_hp_path}")
+        return rows, preds_map
+
+    def _save_holdout_statistical_tables(
+        self,
+        y_test: pd.Series,
+        holdout_models: List[str],
+        preds_store: Dict[tuple, tuple],
+        table_dir: Path,
+        seed: int,
+    ) -> None:
+        """
+        Persist vaulted test-set statistical inference tables (Exact McNemar + Paired Stratified Bootstrap
+        + Paired Wilcoxon Signed-Rank on independent student-level squared errors):
+        1. `holdout_statistical_tests.csv`: Primary comparison (Unbalanced vs. TabRep Balanced).
+        2. `holdout_baseline_comparisons.csv`: Pairwise comparisons involving SMOTE-NC and CTGAN.
+        """
+        primary_frames: List[pd.DataFrame] = []
+        for m_key in holdout_models:
+            if (m_key, "unbalanced") in preds_store and (m_key, "balanced") in preds_store:
+                pred_u, prob_u = preds_store[(m_key, "unbalanced")]
+                pred_b, prob_b = preds_store[(m_key, "balanced")]
+                primary_frames.append(
+                    compute_holdout_statistical_tests(
+                        y_true=y_test.values,
+                        probs_unbal=prob_u,
+                        preds_unbal=pred_u,
+                        probs_bal=prob_b,
+                        preds_bal=pred_b,
+                        model_name=MODEL_DISPLAY_NAMES[m_key],
+                        n_bootstrap=2000,
+                        random_state=seed,
+                        output_path=None,
+                        regime_a_name=REGIME_DISPLAY_NAMES["unbalanced"],
+                        regime_b_name=REGIME_DISPLAY_NAMES["balanced"],
+                    )
+                )
+        if primary_frames:
+            primary_df = pd.concat(primary_frames, ignore_index=True)
+            out_primary = table_dir / "holdout_statistical_tests.csv"
+            primary_df.to_csv(out_primary, index=False)
+            logger.info(f"Saved held-out Exact McNemar, Bootstrap & Wilcoxon table to: {out_primary}")
+
+        comparison_pairs = [
+            ("unbalanced", "smote_nc"),
+            ("unbalanced", "ctgan"),
+            ("smote_nc", "balanced"),
+            ("ctgan", "balanced"),
+        ]
+        comp_frames: List[pd.DataFrame] = []
+        for reg_a, reg_b in comparison_pairs:
+            for m_key in holdout_models:
+                if (m_key, reg_a) in preds_store and (m_key, reg_b) in preds_store:
+                    pred_a, prob_a = preds_store[(m_key, reg_a)]
+                    pred_b, prob_b = preds_store[(m_key, reg_b)]
+                    comp_frames.append(
+                        compute_holdout_statistical_tests(
+                            y_true=y_test.values,
+                            probs_unbal=prob_a,
+                            preds_unbal=pred_a,
+                            probs_bal=prob_b,
+                            preds_bal=pred_b,
+                            model_name=MODEL_DISPLAY_NAMES[m_key],
+                            n_bootstrap=2000,
+                            random_state=seed,
+                            output_path=None,
+                            regime_a_name=REGIME_DISPLAY_NAMES[reg_a],
+                            regime_b_name=REGIME_DISPLAY_NAMES[reg_b],
+                        )
+                    )
+        if comp_frames:
+            comp_df = pd.concat(comp_frames, ignore_index=True)
+            out_comp = table_dir / "holdout_baseline_comparisons.csv"
+            comp_df.to_csv(out_comp, index=False)
+            logger.info(f"Saved held-out baseline pairwise statistical comparison table to: {out_comp}")
+
+    def run_holdout_baselines_and_wilcoxon(self, force: bool = False) -> pd.DataFrame:
+        """
+        Fast holdout-only refresh reusing cached Nested CV hyperparameters (`best_hyperparameters.json`)
+        and cached TabRep balanced training data (`train_balanced_tabrep.parquet`) to add SMOTE-NC & CTGAN
+        rows to Table I (`benchmark_results.csv`) and compute Wilcoxon + McNemar + Bootstrap holdout tables
+        without altering existing Nested CV results, ROC/PR curves, confusion matrices, or SHAP figures.
+        """
+        table_dir = Path(self.config["outputs"]["tables_dir"])
+        processed_dir = Path(self.config["data"]["processed_dir"])
+        hp_path = table_dir / "best_hyperparameters.json"
+        if not hp_path.exists():
+            raise FileNotFoundError(f"Missing cached Nested CV hyperparameters: {hp_path}")
+
+        with open(hp_path, "r", encoding="utf-8") as f:
+            hp_payload = json.load(f)
+
+        champion_info = hp_payload["champion"]
+        canonical_params_map: Dict[tuple, Dict[str, Any]] = {}
+        for m_key, reg_dict in hp_payload.get("candidates", {}).items():
+            for reg_key, info in reg_dict.items():
+                canonical_params_map[(m_key, reg_key)] = info.get("canonical_deploy_params", {})
+
+        train_df = pd.read_parquet(processed_dir / "train_selected.parquet")
+        test_df = pd.read_parquet(processed_dir / "test_selected.parquet")
+        balanced_df = pd.read_parquet(self.config["data"]["train_balanced_parquet"])
+
+        X_train_unbal = train_df.drop(columns=["target"])
+        y_train_unbal = train_df["target"].astype(int)
+        X_test = test_df.drop(columns=["target"])
+        y_test = test_df["target"].astype(int)
+        drop_cols = [c for c in ["target", "is_synthetic"] if c in balanced_df.columns]
+        X_train_bal = balanced_df.drop(columns=drop_cols)
+        y_train_bal = balanced_df["target"].astype(int)
+
+        feature_order = [c for c in X_train_unbal.columns if c in X_train_bal.columns]
+        X_train_unbal = X_train_unbal[feature_order]
+        X_train_bal = X_train_bal[feature_order]
+        X_test = X_test[feature_order]
+
+        cat_reg = categorize_pisa_features(X_train_unbal, self.explorer)
+        self.cat_registry_ = cat_reg
+
+        enc_cfg = self.feat_cfg["encoding"]
+        prep_cfg = self.feat_cfg["preprocessing"]
+        encoder_real = FeatureEncoderScaler(
+            categorical_strategy=enc_cfg["categorical_strategy"],
+            scaler_type=prep_cfg["scaler"],
+            target_encoder_smoothing=enc_cfg["target_encoder_smoothing"],
+            categorization=cat_reg,
+        )
+        X_train_unbal_enc = encoder_real.fit_transform(X_train_unbal, y_train_unbal)
+        X_train_bal_enc = encoder_real.transform(X_train_bal)
+        X_test_enc = encoder_real.transform(X_test)
+
+        seed = int(self.config["execution"]["seed"])
+        use_gpu = bool(self.config["execution"].get("use_gpu", True))
+        classifier_cfgs = {k: dict(v) for k, v in self.model_cfg["classifiers"].items()}
+        if not use_gpu and "tabpfn" in classifier_cfgs:
+            classifier_cfgs["tabpfn"]["device"] = "cpu"
+
+        holdout_models = ["random_forest", "xgboost"]
+        if is_tabpfn_available(require_token=True):
+            holdout_models.append("tabpfn")
+
+        sel_cfg = self.model_cfg.get("selection", {})
+        tune_cfg = self.model_cfg.get("tuning", {})
+        tuner = NestedModelTunerSelector(
+            mode="auto",
+            regime="both",
+            primary_metric=sel_cfg.get("primary_metric", "f1_high_performing"),
+            tie_breakers=sel_cfg.get("tie_breakers", ["balanced_accuracy", "pr_auc", "roc_auc"]),
+            strategy=tune_cfg.get("strategy", "tpe"),
+            n_trials_by_model=tune_cfg.get("n_trials", {"random_forest": 20, "xgboost": 25, "tabpfn": 30}),
+            classifier_configs=classifier_cfgs,
+            random_state=seed,
+        )
+
+        set_seed(seed)
+        results: List[Dict[str, Any]] = []
+        preds_store: Dict[tuple, tuple] = {}
+
+        for m_key in holdout_models:
+            base_cfg = dict(classifier_cfgs.get(m_key, {}))
+            for reg_key in ("unbalanced", "balanced"):
+                X_tr_fit = X_train_unbal_enc if reg_key == "unbalanced" else X_train_bal_enc
+                y_tr_fit = y_train_unbal if reg_key == "unbalanced" else y_train_bal
+                tuned_params = canonical_params_map.get((m_key, reg_key), {})
+                fit_params = dict(base_cfg)
+                fit_params.update(tuned_params)
+                fit_params["random_state"] = seed
+
+                disp_name = f"{MODEL_DISPLAY_NAMES[m_key]} ({REGIME_DISPLAY_NAMES[reg_key]})"
+                logger.info(f"--- Holdout Core Refit & Vaulted Test Eval: {disp_name} ---")
+                if m_key == "random_forest":
+                    clf_obj, y_pred, y_prob, _ = train_random_forest(
+                        X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
+                    )
+                elif m_key == "xgboost":
+                    clf_obj, y_pred, y_prob = train_xgboost(
+                        X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
+                    )
+                elif m_key == "tabpfn":
+                    clf_obj, y_pred, y_prob = train_tabpfn(
+                        X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
+                    )
+                else:
+                    continue
+
+                if clf_obj is None or y_pred is None or y_prob is None:
+                    continue
+
+                is_champ = champion_info["model_key"] == m_key and champion_info["regime"] == reg_key
+                m_row = evaluate_predictions(y_test.values, y_pred, y_prob, model_name=disp_name)
+                m_row["selection_mode"] = "auto"
+                m_row["tuning_source"] = "nested_cv" if (m_key, reg_key) in canonical_params_map else "config_default"
+                m_row["is_cv_selected_champion"] = bool(is_champ)
+                results.append(m_row)
+                preds_store[(m_key, reg_key)] = (y_pred, y_prob)
+
+        baseline_rows, baseline_preds = self._evaluate_baseline_oversamplers_holdout(
+            train_df=train_df,
+            X_train_unbal=X_train_unbal,
+            y_train_unbal=y_train_unbal,
+            X_test_enc=X_test_enc,
+            y_test=y_test,
+            feature_order=feature_order,
+            cat_reg=cat_reg,
+            encoder_real=encoder_real,
+            holdout_models=holdout_models,
+            classifier_cfgs=classifier_cfgs,
+            tuner=tuner,
+            resolved_mode="auto",
+            table_dir=table_dir,
+            seed=seed,
+            force=force,
+        )
+        results.extend(baseline_rows)
+        preds_store.update(baseline_preds)
+
+        res_df = format_metrics_table(results, output_path=str(table_dir / "benchmark_results.csv"))
+        self._save_holdout_statistical_tables(
+            y_test=y_test,
+            holdout_models=holdout_models,
+            preds_store=preds_store,
+            table_dir=table_dir,
+            seed=seed,
         )
         return res_df
