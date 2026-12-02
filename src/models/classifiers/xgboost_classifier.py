@@ -7,7 +7,6 @@ from typing import Tuple, Optional, Dict, Any
 import numpy as np
 import pandas as pd
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 DEFAULT_XGB_PARAMS: Dict[str, Any] = {

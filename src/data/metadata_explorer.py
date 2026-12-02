@@ -8,11 +8,11 @@ import os
 import re
 import json
 import logging
-from typing import Dict, List, Optional, Any
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple, Any
 import pandas as pd
 import pyreadstat
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 ORDINAL_KEYWORDS = [
@@ -28,11 +28,17 @@ ORDINAL_KEYWORDS = [
     'once', 'twice'
 ]
 
+ORDINAL_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(kw) for kw in ORDINAL_KEYWORDS) + r")\b",
+    re.IGNORECASE,
+)
+
 ADMIN_VARS = {
-    'CNTSCHID', 'CNTSTUID', 'CYC', 'STRATUM', 'SUBNATIO', 'NatCen', 'VER_DAT',
+    'CNTSCHID', 'CNTSTUID', 'CYC', 'STRATUM', 'SUBNATIO', 'NATCEN', 'VER_DAT',
     'CNT', 'CNTRYID', 'BOOKID', 'REGION', 'LANGTEST_QQQ', 'LANGTEST_COG', 'LANGTEST_PAQ',
     'WVARSTRR', 'UNIT', 'ADMINMODE'
 }
+_ADMIN_VARS_UPPER = {v.upper() for v in ADMIN_VARS}
 
 KNOWN_NOMINALS = {
     'LANGN', 'PROGN', 'OCOD1', 'OCOD2', 'OCOD3', 'COBN_S', 'COBN_M', 'COBN_F',
@@ -40,6 +46,157 @@ KNOWN_NOMINALS = {
 }
 
 MISSING_TERMS = ['missing', 'valid skip', 'not applicable', 'invalid', 'no response', 'not reached']
+
+
+def _strip_sas_comments(text: str) -> str:
+    """Remove SAS /* ... */ block comments while preserving quoted strings."""
+    out: List[str] = []
+    i, n = 0, len(text)
+    quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            out.append(ch)
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            if end == -1:
+                break
+            out.append(" ")
+            i = end + 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _split_sas_statements(text: str) -> List[str]:
+    """Split SAS code into semicolon-terminated statements without splitting inside quotes."""
+    statements: List[str] = []
+    buf: List[str] = []
+    i, n = 0, len(text)
+    quote: Optional[str] = None
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                if i + 1 < n and text[i + 1] == quote:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+        elif ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+        elif ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _parse_value_pairs(body: str) -> List[Tuple[str, str]]:
+    """Parse quote-aware `key = "label"` pairs inside a SAS `value` block."""
+    pairs: List[Tuple[str, str]] = []
+    i, n = 0, len(body)
+    while i < n:
+        while i < n and body[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        # Scan key up to unquoted '='
+        key_buf: List[str] = []
+        quote: Optional[str] = None
+        found_eq = False
+        while i < n:
+            ch = body[i]
+            if quote is not None:
+                key_buf.append(ch)
+                if ch == quote:
+                    if i + 1 < n and body[i + 1] == quote:
+                        key_buf.append(body[i + 1])
+                        i += 2
+                        continue
+                    quote = None
+                i += 1
+            elif ch in ("'", '"'):
+                quote = ch
+                key_buf.append(ch)
+                i += 1
+            elif ch == "=":
+                found_eq = True
+                i += 1
+                break
+            else:
+                key_buf.append(ch)
+                i += 1
+
+        if not found_eq:
+            break
+
+        while i < n and body[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        # Scan label (quoted string with SAS doubled-quote unescaping, or unquoted token)
+        if body[i] in ("'", '"'):
+            q = body[i]
+            i += 1
+            val_buf: List[str] = []
+            while i < n:
+                ch = body[i]
+                if ch == q:
+                    if i + 1 < n and body[i + 1] == q:
+                        val_buf.append(q)
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                val_buf.append(ch)
+                i += 1
+            raw_v = "".join(val_buf).strip()
+        else:
+            val_buf = []
+            while i < n and not body[i].isspace():
+                val_buf.append(body[i])
+                i += 1
+            raw_v = "".join(val_buf).strip()
+
+        raw_k = "".join(key_buf).strip().strip("'").strip('"')
+        if raw_k:
+            pairs.append((raw_k, raw_v))
+    return pairs
+
+
+def _try_float(val: str) -> Optional[float]:
+    try:
+        parsed = float(val)
+        return parsed if parsed == parsed and abs(parsed) != float("inf") else None
+    except ValueError:
+        return None
 
 
 class PISAMetadataExplorer:
@@ -59,52 +216,53 @@ class PISAMetadataExplorer:
         self.dictionary: Dict[str, Dict[str, Any]] = {}
 
     def parse_formats(self) -> tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
-        """Parses PROC FORMAT value definitions and FORMAT variable mappings."""
+        """Parses PROC FORMAT value definitions and all FORMAT variable mappings."""
         if not os.path.exists(self.sas_format_path):
             raise FileNotFoundError(f"Format file not found at: {self.sas_format_path}")
 
         logger.info(f"Parsing SAS format definitions from {self.sas_format_path}...")
         with open(self.sas_format_path, "r", encoding="latin1") as f:
-            text = f.read()
+            text = _strip_sas_comments(f.read())
 
-        # 1. Parse value definitions: value <format_name> ... ; (support "value $ FORMAT" syntax)
-        val_pattern = re.compile(r"value\s+(\$?\s*\w+)(.*?);", re.DOTALL | re.IGNORECASE)
         format_defs: Dict[str, Dict[str, Any]] = {}
+        var_to_format: Dict[str, str] = {}
 
-        for m in val_pattern.finditer(text):
-            fmt_name = m.group(1).upper().replace(" ", "")
-            body = m.group(2).strip()
+        value_header = re.compile(r"^value\s+(\$?\s*\w+)\b(.*)$", re.DOTALL | re.IGNORECASE)
+        format_header = re.compile(r"^format\b(.*)$", re.DOTALL | re.IGNORECASE)
 
-            categories: Dict[str, str] = {}
-            missing_codes: Dict[str, str] = {}
+        for stmt in _split_sas_statements(text):
+            m_val = value_header.match(stmt)
+            if m_val:
+                fmt_name = m_val.group(1).upper().replace(" ", "")
+                body = m_val.group(2).strip()
 
-            for line in body.split("\n"):
-                if "=" in line:
-                    parts = line.split("=", 1)
-                    raw_k = parts[0].strip().strip("'").strip('"')
-                    raw_v = parts[1].strip().strip('"').strip("'")
-
+                categories: Dict[str, str] = {}
+                missing_codes: Dict[str, str] = {}
+                for raw_k, raw_v in _parse_value_pairs(body):
                     if any(term in raw_v.lower() for term in MISSING_TERMS):
                         missing_codes[raw_k] = raw_v
                     else:
                         categories[raw_k] = raw_v
 
-            format_defs[fmt_name] = {
-                "categories": categories,
-                "missing_codes": missing_codes,
-                "is_missing_only": len(categories) == 0
-            }
+                format_defs[fmt_name] = {
+                    "categories": categories,
+                    "missing_codes": missing_codes,
+                    "is_missing_only": len(categories) == 0,
+                }
+                continue
 
-        # 2. Parse variable-to-format assignments: format var1 fmt1. var2 fmt2. ... ;
-        var_to_format: Dict[str, str] = {}
-        fmt_assign_match = re.search(r"\bformat\s*\n(.*?);", text, re.DOTALL | re.IGNORECASE)
-        if fmt_assign_match:
-            for line in fmt_assign_match.group(1).strip().split("\n"):
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    var_name = parts[0].upper()
-                    fmt_ref = parts[1].rstrip(".").upper().replace(" ", "")
-                    var_to_format[var_name] = fmt_ref
+            m_fmt = format_header.match(stmt)
+            if m_fmt:
+                tokens = m_fmt.group(1).split()
+                pending_vars: List[str] = []
+                for tok in tokens:
+                    if "." in tok:
+                        fmt_ref = tok.rstrip(".").upper().replace(" ", "")
+                        for var_name in pending_vars:
+                            var_to_format[var_name] = fmt_ref
+                        pending_vars = []
+                    else:
+                        pending_vars.append(tok.upper())
 
         logger.info(f"Parsed {len(format_defs)} format definitions and {len(var_to_format)} variable mappings.")
         return format_defs, var_to_format
@@ -145,7 +303,7 @@ class PISAMetadataExplorer:
                 var_type = "plausible_value"
             elif col_upper.startswith("W_") or "SENWT" in col_upper:
                 var_type = "survey_weight"
-            elif col_upper in ADMIN_VARS:
+            elif col_upper in _ADMIN_VARS_UPPER:
                 var_type = "identifier_admin"
             elif col_upper in KNOWN_NOMINALS:
                 var_type = "nominal"
@@ -159,15 +317,21 @@ class PISAMetadataExplorer:
                 cats = fdef["categories"]
                 n_cats = len(cats)
                 if n_cats == 2:
-                    var_type = "binary"
+                    num_keys = [_try_float(k) for k in cats.keys()]
+                    if all(v is not None for v in num_keys) and abs(num_keys[1] - num_keys[0]) > 1.0:
+                        var_type = "ordinal"
+                    else:
+                        var_type = "binary"
                 else:
-                    cats_lower = " ".join(cats.values()).lower()
-                    if any(kw in cats_lower for kw in ORDINAL_KEYWORDS):
+                    cats_text = " ".join(cats.values())
+                    if ORDINAL_PATTERN.search(cats_text):
                         var_type = "ordinal"
                     elif all(c.strip().isdigit() for c in cats.values()):
                         var_type = "ordinal"
                     else:
                         var_type = "nominal"
+            elif str(raw_type).lower() == "double":
+                var_type = "continuous_scale"
             else:
                 logger.warning(
                     f"Variable '{col}' (format={fmt_name}, storage={raw_type}) cannot be deterministically mapped. "
@@ -188,10 +352,13 @@ class PISAMetadataExplorer:
 
         self.dictionary = dictionary
 
-        # Save to cache
-        os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
-        with open(self.cache_path, "w", encoding="utf-8") as f:
+        # Save to cache atomically
+        cache_file = Path(self.cache_path)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_cache = cache_file.with_suffix(cache_file.suffix + ".tmp")
+        with open(temp_cache, "w", encoding="utf-8") as f:
             json.dump(dictionary, f, indent=2, ensure_ascii=False)
+        temp_cache.replace(cache_file)
         logger.info(f"Cached metadata dictionary to {self.cache_path} ({len(dictionary)} variables).")
 
         return self.dictionary
@@ -262,7 +429,11 @@ class PISAMetadataExplorer:
                 pass
         return codes
 
-    def get_schema_categorization(self, columns: List[str]) -> Dict[str, List[str]]:
+    def get_schema_categorization(
+        self,
+        columns: List[str],
+        ignore_cols: Optional[Iterable[str]] = None,
+    ) -> Dict[str, List[str]]:
         """
         Categorizes a list of feature column names into:
         - nominal_cols
@@ -274,6 +445,7 @@ class PISAMetadataExplorer:
         if not self.dictionary:
             self.build_dictionary()
 
+        ignored = set(ignore_cols) if ignore_cols is not None else set()
         nominal_cols = []
         ordinal_discrete_cols = []
         binary_cols = []
@@ -281,7 +453,7 @@ class PISAMetadataExplorer:
         other_cols = []
 
         for col in columns:
-            if col in ("target", "is_synthetic"):
+            if col in ignored:
                 continue
             v = self.dictionary.get(col) or self.dictionary.get(col.upper())
             if v is None:
@@ -309,6 +481,7 @@ class PISAMetadataExplorer:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     explorer = PISAMetadataExplorer()
     df_meta = explorer.build_dictionary()
     print("\nSummary of Variable Types:")

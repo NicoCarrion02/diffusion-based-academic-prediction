@@ -20,35 +20,39 @@ from src.data.converter import convert_sas_to_parquet
 from src.data.downloader import ensure_raw_dataset
 from src.data.loader import prepare_train_test_data
 from src.evaluation.explainability import (
+    compute_permutation_shap_explanations,
     compute_shap_explanations,
+    compute_shap_rank_concordance,
     plot_shap_global_importance,
     plot_shap_summary,
     plot_shap_waterfall_cases,
 )
-from src.evaluation.metrics import evaluate_predictions, format_metrics_table
+from src.evaluation.metrics import compute_binary_metrics, evaluate_predictions, format_metrics_table
 from src.evaluation.plots import (
     plot_confusion_matrices,
     plot_feature_importances,
     plot_precision_recall_curves,
     plot_roc_curves,
 )
-from src.evaluation.statistical_tests import compute_holdout_statistical_tests
+from src.evaluation.statistical_tests import compute_holdout_statistical_tests, holm_bonferroni_adjust
 from src.evaluation.tuning import (
     MODEL_DISPLAY_NAMES,
     REGIME_DISPLAY_NAMES,
     NestedFoldCacheManager,
     NestedModelTunerSelector,
+    SplitArtifact,
+    encode_balanced_with_oof_parity,
+    find_optimal_threshold,
 )
 from src.features.cleaner import categorize_pisa_features, clean_pisa_survey_codes
 from src.features.preprocessor import FeatureEncoderScaler, NativeImputer
 from src.features.selector import FeatureSelector
-from src.models.classifiers.baseline_comparisons import train_xgboost
+from src.models.classifiers.xgboost_classifier import train_xgboost
 from src.models.classifiers.random_forest import train_random_forest
-from src.models.classifiers.tabpfn_classifier import is_tabpfn_available, train_tabpfn
+from src.models.classifiers.tabpfn_classifier import ensure_env_loaded, is_tabpfn_available, train_tabpfn
 from src.models.diffusion.balancer import DatasetBalancer
 from src.models.diffusion.tabrep_adapter import set_seed
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -59,9 +63,11 @@ class MasterPipeline:
         features_path: str = "configs/features.yaml",
         models_path: str = "configs/models.yaml",
     ):
+        ensure_env_loaded()
         self.config = self._load_yaml(config_path)
         self.feat_cfg = self._load_yaml(features_path)
         self.model_cfg = self._load_yaml(models_path)
+        set_seed(int(self.config.get("execution", {}).get("seed", 42)))
 
         from src.data.metadata_explorer import PISAMetadataExplorer
 
@@ -80,7 +86,7 @@ class MasterPipeline:
         with open(path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
 
-    def run_download(self) -> Path:
+    def run_download(self, force: bool = False, force_download: bool = False) -> Path:
         """Step 1: Ensure raw dataset and format definitions are present locally."""
         cfg = self.config["data"]
         return ensure_raw_dataset(
@@ -89,6 +95,8 @@ class MasterPipeline:
             sas_format_filename=cfg.get("sas_format_filename", "CY08MSP_STU_QQQ.FORMAT.SAS"),
             zip_filename=cfg["zip_filename"],
             download_url=cfg["download_url"],
+            force=force,
+            force_download=force_download,
         )
 
     def run_convert(self, force: bool = False) -> Path:
@@ -254,6 +262,95 @@ class MasterPipeline:
         )
         return balanced_df
 
+    @staticmethod
+    def _encode_holdout_balanced_with_oof_parity(
+        encoder_real: FeatureEncoderScaler,
+        X_train_unbal_enc: pd.DataFrame,
+        y_train_unbal: pd.Series,
+        balanced_df: Optional[pd.DataFrame],
+        feature_order: List[str],
+        target_col: str,
+        random_state: int,
+    ) -> Tuple[Optional[pd.DataFrame], Optional[pd.Series]]:
+        """
+        Preserve OOF target-encoding parity for real rows inside a balanced holdout split:
+        real rows reuse `X_train_unbal_enc` (5-fold OOF), and only synthetic rows
+        (`is_synthetic == 1`) call `encoder_real.transform(...)`.
+        """
+        if balanced_df is None:
+            return None, None
+        if "is_synthetic" in balanced_df.columns:
+            syn_df = balanced_df[balanced_df["is_synthetic"] == 1]
+            X_syn_raw = syn_df[feature_order].reset_index(drop=True)
+            y_syn = syn_df[target_col].astype(int).reset_index(drop=True)
+            X_syn_enc = (
+                encoder_real.transform_synthetic_oof(X_syn_raw, random_state=random_state).reset_index(drop=True)
+                if len(X_syn_raw) > 0
+                else X_train_unbal_enc.iloc[:0].copy()
+            )
+            X_bal = pd.concat([X_train_unbal_enc.reset_index(drop=True), X_syn_enc], axis=0, ignore_index=True)
+            y_bal = pd.concat([y_train_unbal.reset_index(drop=True).astype(int), y_syn], axis=0, ignore_index=True)
+            perm = np.random.RandomState(int(random_state)).permutation(len(y_bal))
+            return X_bal.iloc[perm].reset_index(drop=True), y_bal.iloc[perm].reset_index(drop=True)
+        X_bal_raw = balanced_df[feature_order]
+        return encoder_real.transform(X_bal_raw), balanced_df[target_col].astype(int).reset_index(drop=True)
+
+    @staticmethod
+    def _fit_and_eval_holdout_model(
+        m_key: str,
+        reg_key: str,
+        X_tr_fit: pd.DataFrame,
+        y_tr_fit: pd.Series,
+        X_test_enc: pd.DataFrame,
+        y_test: pd.Series,
+        base_cfg: Dict[str, Any],
+        tuned_params: Dict[str, Any],
+        resolved_mode: str,
+        tuning_source: str,
+        is_champion: bool,
+        optimal_threshold: float,
+        seed: int,
+    ) -> Tuple[Optional[Any], Optional[np.ndarray], Optional[np.ndarray], Optional[Dict[str, Any]]]:
+        """Train a single holdout classifier, compute fixed-0.50 metrics, and append tuned-threshold metrics."""
+        fit_params = dict(base_cfg)
+        fit_params.update(tuned_params)
+        fit_params["random_state"] = seed
+
+        disp_name = f"{MODEL_DISPLAY_NAMES[m_key]} ({REGIME_DISPLAY_NAMES[reg_key]})"
+        logger.info(f"--- Holdout Final Refit & Vaulted Test Eval: {disp_name} ---")
+
+        if m_key == "random_forest":
+            clf_obj, y_pred, y_prob = train_random_forest(
+                X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
+            )
+        elif m_key == "xgboost":
+            clf_obj, y_pred, y_prob = train_xgboost(
+                X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
+            )
+        elif m_key == "tabpfn":
+            clf_obj, y_pred, y_prob = train_tabpfn(
+                X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
+            )
+        else:
+            return None, None, None, None
+
+        if clf_obj is None or y_pred is None or y_prob is None:
+            return None, None, None, None
+
+        m_row = evaluate_predictions(y_test.values, y_pred, y_prob, model_name=disp_name)
+        m_row["selection_mode"] = resolved_mode
+        m_row["tuning_source"] = tuning_source
+        m_row["is_cv_selected_champion"] = bool(is_champion)
+
+        # C25 (Option A): append inner-fold threshold-tuned F1 & Recall alongside fixed-0.50 metrics
+        y_pred_tuned = (np.asarray(y_prob, dtype=np.float64) >= float(optimal_threshold)).astype(int)
+        tuned_m = compute_binary_metrics(y_test.values, y_pred_tuned, y_prob)
+        m_row["optimal_threshold"] = round(float(optimal_threshold), 4)
+        m_row["f1_high_performing_tuned_thresh"] = float(tuned_m["f1_high_performing"])
+        m_row["recall_high_performing_tuned_thresh"] = float(tuned_m["recall_high_performing"])
+
+        return clf_obj, y_pred, y_prob, m_row
+
     def run_benchmark(
         self,
         force: bool = False,
@@ -263,30 +360,14 @@ class MasterPipeline:
         primary_metric: Optional[str] = None,
         n_trials_override: Optional[int] = None,
         no_tune: bool = False,
+        enable_tabpfn_shap: bool = False,
     ) -> pd.DataFrame:
         """
         Step 6: Execute leakage-free Nested CV tuning & model selection on `train.parquet`,
         refit models with CV-selected hyperparameters on 100% training data (using real-cohort
-        target encoding), evaluate ONCE on vaulted `test.parquet`, and generate statistical
+        OOF target encoding), evaluate ONCE on vaulted `test.parquet`, and generate statistical
         inference tables + SHAP interpretability figures.
         """
-        table_dir = Path(self.config["outputs"]["tables_dir"])
-        fig_dir = Path(self.config["outputs"]["figures_dir"])
-        bench_csv = table_dir / "benchmark_results.csv"
-        cv_sel_csv = table_dir / "cv_model_selection_results.csv"
-
-        has_cli_override = any([
-            mode is not None,
-            selected_models is not None,
-            regime is not None,
-            primary_metric is not None,
-            n_trials_override is not None,
-            no_tune,
-        ])
-        if not force and not has_cli_override and bench_csv.exists() and cv_sel_csv.exists():
-            logger.info(f"Cached benchmark tables found in {table_dir}. Skipping (use --force to recompute).")
-            return pd.read_csv(bench_csv)
-
         sel_cfg = self.model_cfg.get("selection", {})
         tune_cfg = self.model_cfg.get("tuning", {})
         val_cfg = self.model_cfg.get("validation", {})
@@ -300,6 +381,33 @@ class MasterPipeline:
         resolved_strategy = "none" if no_tune else tune_cfg.get("strategy", "tpe")
         seed = int(self.config["execution"]["seed"])
         use_gpu = bool(self.config["execution"].get("use_gpu", True))
+
+        # C20: Isolate manual runs under outputs/{tables,figures}/manual/ to protect canonical auto artifacts
+        base_table_dir = Path(self.config["outputs"]["tables_dir"])
+        base_fig_dir = Path(self.config["outputs"]["figures_dir"])
+        if resolved_mode == "manual":
+            table_dir = base_table_dir / "manual"
+            fig_dir = base_fig_dir / "manual"
+            model_slug = "_".join(m.strip().lower() for m in (selected_models or ["manual"]))
+            bench_csv = table_dir / f"benchmark_results_{model_slug}_{resolved_regime}.csv"
+        else:
+            table_dir = base_table_dir
+            fig_dir = base_fig_dir
+            bench_csv = table_dir / "benchmark_results.csv"
+        cv_sel_csv = table_dir / "cv_model_selection_results.csv"
+
+        has_cli_override = any([
+            mode is not None,
+            selected_models is not None,
+            regime is not None,
+            primary_metric is not None,
+            n_trials_override is not None,
+            no_tune,
+            enable_tabpfn_shap,
+        ])
+        if not force and not has_cli_override and bench_csv.exists() and cv_sel_csv.exists():
+            logger.info(f"Cached benchmark tables found in {table_dir}. Skipping (use --force to recompute).")
+            return pd.read_csv(bench_csv)
 
         classifier_cfgs = {k: dict(v) for k, v in self.model_cfg["classifiers"].items()}
         if not use_gpu and "tabpfn" in classifier_cfgs:
@@ -339,7 +447,7 @@ class MasterPipeline:
             primary_metric=resolved_metric,
             tie_breakers=sel_cfg.get("tie_breakers", ["balanced_accuracy", "pr_auc", "roc_auc"]),
             strategy=resolved_strategy,
-            outer_cv_folds=tune_cfg.get("outer_cv_folds", val_cfg.get("cv_folds", 5)),
+            outer_cv_folds=tune_cfg.get("outer_cv_folds", 5),
             inner_cv_folds=tune_cfg.get("inner_cv_folds", 1),
             inner_val_ratio=tune_cfg.get("inner_val_ratio", 0.20),
             n_trials_by_model=tune_cfg.get("n_trials", {"random_forest": 20, "xgboost": 25, "tabpfn": 30}),
@@ -364,6 +472,7 @@ class MasterPipeline:
             output_tables_dir=str(table_dir),
         )
         canonical_params_map = nested_out["canonical_params_map"]
+        optimal_thresholds_map = nested_out.get("optimal_thresholds_map", {})
         champion_info = nested_out["champion"]
         selection_df = nested_out["selection_df"]
 
@@ -397,12 +506,9 @@ class MasterPipeline:
 
         if balanced_df is not None:
             drop_cols = [c for c in [target_col, "is_synthetic"] if c in balanced_df.columns]
-            X_train_bal = balanced_df.drop(columns=drop_cols)
-            y_train_bal = balanced_df[target_col].astype(int)
-            feature_order = [c for c in X_train_unbal.columns if c in X_train_bal.columns]
-            X_train_bal = X_train_bal[feature_order]
+            bal_feature_set = set(balanced_df.columns) - set(drop_cols)
+            feature_order = [c for c in X_train_unbal.columns if c in bal_feature_set]
         else:
-            X_train_bal, y_train_bal = None, None
             feature_order = list(X_train_unbal.columns)
 
         X_train_unbal = X_train_unbal[feature_order]
@@ -413,15 +519,24 @@ class MasterPipeline:
             cat_reg = categorize_pisa_features(X_train_unbal, self.explorer)
             self.cat_registry_ = cat_reg
 
-        # Fit FeatureEncoderScaler on observed training rows (X_train_unbal, y_train_unbal)
+        # C05 Alt A: Fit FeatureEncoderScaler on observed training rows with OOF balanced-row parity
         encoder_real = FeatureEncoderScaler(
             categorical_strategy=enc_cfg["categorical_strategy"],
             scaler_type=prep_cfg["scaler"],
             target_encoder_smoothing=enc_cfg["target_encoder_smoothing"],
             categorization=cat_reg,
+            random_state=seed,
         )
         X_train_unbal_enc = encoder_real.fit_transform(X_train_unbal, y_train_unbal)
-        X_train_bal_enc = encoder_real.transform(X_train_bal) if X_train_bal is not None else None
+        X_train_bal_enc, y_train_bal = self._encode_holdout_balanced_with_oof_parity(
+            encoder_real=encoder_real,
+            X_train_unbal_enc=X_train_unbal_enc,
+            y_train_unbal=y_train_unbal,
+            balanced_df=balanced_df,
+            feature_order=feature_order,
+            target_col=target_col,
+            random_state=seed,
+        )
         X_test_enc = encoder_real.transform(X_test)
 
         set_seed(seed)
@@ -438,9 +553,8 @@ class MasterPipeline:
                 )
 
         results: List[Dict[str, Any]] = []
-        models_roc: Dict[str, Any] = {}
-        models_pr: Dict[str, Any] = {}
-        models_cm: Dict[str, Any] = {}
+        models_curves: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        models_cm: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
         trained_objects: Dict[tuple, Any] = {}
         preds_store: Dict[tuple, tuple] = {}
         rf_importances: Optional[pd.Series] = None
@@ -451,59 +565,42 @@ class MasterPipeline:
                 X_tr_fit = X_train_unbal_enc if reg_key == "unbalanced" else X_train_bal_enc
                 y_tr_fit = y_train_unbal if reg_key == "unbalanced" else y_train_bal
                 tuned_params = canonical_params_map.get((m_key, reg_key), {})
-                fit_params = dict(base_cfg)
-                fit_params.update(tuned_params)
-                fit_params["random_state"] = seed
+                opt_thresh = float(optimal_thresholds_map.get((m_key, reg_key), 0.50))
+                is_champ = champion_info["model_key"] == m_key and champion_info["regime"] == reg_key
+                tuning_src = "nested_cv" if (m_key, reg_key) in canonical_params_map else "config_default"
 
-                disp_name = f"{MODEL_DISPLAY_NAMES[m_key]} ({REGIME_DISPLAY_NAMES[reg_key]})"
-                logger.info(f"--- Holdout Final Refit & Vaulted Test Eval: {disp_name} ---")
-
-                if m_key == "random_forest":
-                    clf_obj, y_pred, y_prob, imp = train_random_forest(
-                        X_train=X_tr_fit,
-                        y_train=y_tr_fit,
-                        X_test=X_test_enc,
-                        **fit_params,
-                    )
-                    if rf_importances is None:
-                        rf_importances = imp
-                elif m_key == "xgboost":
-                    clf_obj, y_pred, y_prob = train_xgboost(
-                        X_train=X_tr_fit,
-                        y_train=y_tr_fit,
-                        X_test=X_test_enc,
-                        **fit_params,
-                    )
-                elif m_key == "tabpfn":
-                    clf_obj, y_pred, y_prob = train_tabpfn(
-                        X_train=X_tr_fit,
-                        y_train=y_tr_fit,
-                        X_test=X_test_enc,
-                        **fit_params,
-                    )
-                else:
-                    continue
-
-                if clf_obj is None or y_pred is None or y_prob is None:
-                    continue
-
-                is_champ = (
-                    champion_info["model_key"] == m_key and champion_info["regime"] == reg_key
+                clf_obj, y_pred, y_prob, m_row = self._fit_and_eval_holdout_model(
+                    m_key=m_key,
+                    reg_key=reg_key,
+                    X_tr_fit=X_tr_fit,
+                    y_tr_fit=y_tr_fit,
+                    X_test_enc=X_test_enc,
+                    y_test=y_test,
+                    base_cfg=base_cfg,
+                    tuned_params=tuned_params,
+                    resolved_mode=resolved_mode,
+                    tuning_source=tuning_src,
+                    is_champion=is_champ,
+                    optimal_threshold=opt_thresh,
+                    seed=seed,
                 )
-                m_row = evaluate_predictions(y_test.values, y_pred, y_prob, model_name=disp_name)
-                m_row["selection_mode"] = resolved_mode
-                m_row["tuning_source"] = "nested_cv" if (m_key, reg_key) in canonical_params_map else "config_default"
-                m_row["is_cv_selected_champion"] = bool(is_champ)
-                results.append(m_row)
+                if clf_obj is None or y_pred is None or y_prob is None or m_row is None:
+                    continue
 
-                models_roc[disp_name] = (y_test.values, y_prob)
-                models_pr[disp_name] = (y_test.values, y_prob)
+                if m_key == "random_forest" and rf_importances is None:
+                    rf_importances = pd.Series(
+                        clf_obj.feature_importances_, index=X_tr_fit.columns
+                    ).sort_values(ascending=False)
+
+                disp_name = m_row["model"]
+                results.append(m_row)
+                models_curves[disp_name] = (y_test.values, y_prob)
                 models_cm[disp_name] = (y_test.values, y_pred)
                 trained_objects[(m_key, reg_key)] = clf_obj
                 preds_store[(m_key, reg_key)] = (y_pred, y_prob)
 
-        # Classic oversampling baselines (SMOTE-NC & CTGAN) strictly for holdout Table I
-        # and pairwise statistical tests (never added to ROC/PR, CM, fidelity, or SHAP plots)
+        # Classic oversampling baselines (SMOTE-NC & CTGAN) for benchmark_results.csv
+        # and pairwise statistical tests (kept separate from primary ROC/PR, CM, and TreeSHAP figures)
         base_os_cfg = self.model_cfg.get("baseline_oversamplers", {})
         if (
             bool(base_os_cfg.get("enabled", True))
@@ -512,7 +609,9 @@ class MasterPipeline:
         ):
             baseline_rows, baseline_preds = self._evaluate_baseline_oversamplers_holdout(
                 train_df=train_df,
-                X_train_unbal=X_train_unbal,
+                X_train_raw_clean=X_train_full,
+                y_train_raw_clean=y_train_full,
+                X_train_unbal_enc=X_train_unbal_enc,
                 y_train_unbal=y_train_unbal,
                 X_test_enc=X_test_enc,
                 y_test=y_test,
@@ -548,18 +647,16 @@ class MasterPipeline:
         # Stage 6D: Figures & Champion Tree SHAP Explainability
         # ------------------------------------------------------------------
         fig_dir.mkdir(parents=True, exist_ok=True)
-        if models_roc:
-            plot_roc_curves(models_roc, str(fig_dir / "roc_curves.png"))
-            plot_precision_recall_curves(models_pr, str(fig_dir / "precision_recall_curves.png"))
+        if models_curves:
+            plot_roc_curves(models_curves, str(fig_dir / "roc_curves.png"))
+            plot_precision_recall_curves(models_curves, str(fig_dir / "precision_recall_curves.png"))
             plot_confusion_matrices(models_cm, str(fig_dir / "confusion_matrices.png"))
         if rf_importances is not None:
             plot_feature_importances(rf_importances, top_n=20, output_path=str(fig_dir / "feature_importance.png"))
 
-        logger.info(
-            "--- Stage 6E: Exact TreeExplainer SHAP on Nested-CV Champion Tree Model --- "
-            "(Note: TabPFNv3 is a zero-shot Transformer evaluated on holdout without Nested CV tuning "
-            "and is incompatible with exact polynomial-time TreeExplainer SHAP.)"
-        )
+        logger.info("--- Stage 6E: Exact TreeExplainer SHAP on Nested-CV Champion Tree Model ---")
+        tree_shap_values = None
+        tree_shap_label = "TreeSHAP"
         try:
             shap_target_key = None
             for _, r in selection_df.iterrows():
@@ -571,13 +668,20 @@ class MasterPipeline:
             if shap_target_key is not None:
                 shap_model = trained_objects[shap_target_key]
                 _, shap_prob = preds_store[shap_target_key]
-                explainer, shap_values = compute_shap_explanations(shap_model, X_test_enc)
-                plot_shap_summary(shap_values, max_display=15, output_path=str(fig_dir / "shap_summary_beeswarm.png"))
+                tree_shap_label = f"{MODEL_DISPLAY_NAMES[shap_target_key[0]]}_{shap_target_key[1]}"
+                _, tree_shap_values = compute_shap_explanations(
+                    shap_model,
+                    X_test_enc,
+                    display_data=X_test,
+                )
+                plot_shap_summary(
+                    tree_shap_values, max_display=15, output_path=str(fig_dir / "shap_summary_beeswarm.png")
+                )
                 plot_shap_global_importance(
-                    shap_values, max_display=15, output_path=str(fig_dir / "shap_importance_bar.png")
+                    tree_shap_values, max_display=15, output_path=str(fig_dir / "shap_importance_bar.png")
                 )
                 plot_shap_waterfall_cases(
-                    shap_values, y_test.values, shap_prob, output_dir=str(fig_dir), max_display=12
+                    tree_shap_values, y_test.values, shap_prob, output_dir=str(fig_dir), max_display=12
                 )
                 logger.info(
                     f"Saved complete SHAP figures for Nested-CV Tree Champion "
@@ -587,6 +691,74 @@ class MasterPipeline:
                 logger.info("Skipping TreeExplainer SHAP plots (no tree-based model active in current selection).")
         except Exception as e:
             logger.warning(f"SHAP explanation generation notice: {e}")
+
+        # ------------------------------------------------------------------
+        # Stage 6F (I02 Opt-In): Cached Two-Tier PermutationExplainer for TabPFNv3
+        # ------------------------------------------------------------------
+        tp_shap_cfg = self.model_cfg.get("explainability", {}).get("tabpfn_shap", {})
+        run_tabpfn_shap = bool(enable_tabpfn_shap) or bool(tp_shap_cfg.get("enabled", False))
+        if run_tabpfn_shap:
+            tp_target_key = None
+            for cand_key in (("tabpfn", "balanced"), ("tabpfn", "unbalanced")):
+                if cand_key in trained_objects:
+                    tp_target_key = cand_key
+                    break
+            if tp_target_key is not None:
+                try:
+                    tp_model = trained_objects[tp_target_key]
+                    _, tp_prob = preds_store[tp_target_key]
+                    bg_df = X_train_unbal_enc if tp_target_key[1] == "unbalanced" else X_train_bal_enc
+                    tp_cache = processed_dir / f"tabpfn_shap_cache_{tp_target_key[1]}.npz"
+                    tp_res = compute_permutation_shap_explanations(
+                        model=tp_model,
+                        X_background=bg_df,
+                        X_eval=X_test_enc,
+                        y_eval=y_test,
+                        y_pred_prob=tp_prob,
+                        display_data=X_test,
+                        background_samples=int(tp_shap_cfg.get("background_samples", 50)),
+                        eval_samples=int(tp_shap_cfg.get("eval_samples", 120)),
+                        max_evals=int(tp_shap_cfg.get("max_evals", 601)),
+                        waterfall_max_evals=int(tp_shap_cfg.get("waterfall_max_evals", 2001)),
+                        batch_size=int(tp_shap_cfg.get("batch_size", 512)),
+                        random_state=seed,
+                        cache_path=tp_cache,
+                        force=force,
+                    )
+                    plot_shap_summary(
+                        tp_res["global_explanation"],
+                        max_display=15,
+                        output_path=str(fig_dir / "shap_tabpfn_summary_beeswarm.png"),
+                        title="TabPFNv3 PermutationSHAP Beeswarm - Academic Performance Drivers",
+                    )
+                    plot_shap_global_importance(
+                        tp_res["global_explanation"],
+                        max_display=15,
+                        output_path=str(fig_dir / "shap_tabpfn_importance_bar.png"),
+                        title="TabPFNv3 Global Feature Importance (Mean |PermutationSHAP|)",
+                    )
+                    if tp_res["waterfall_explanation"] is not None:
+                        plot_shap_waterfall_cases(
+                            tp_res["waterfall_explanation"],
+                            y_test.values,
+                            tp_prob,
+                            output_dir=str(fig_dir),
+                            max_display=12,
+                            filename_prefix="shap_tabpfn_waterfall_",
+                            cases_override=tp_res["waterfall_cases"],
+                        )
+                    if tree_shap_values is not None:
+                        compute_shap_rank_concordance(
+                            shap_a=tree_shap_values,
+                            shap_b=tp_res["global_explanation"],
+                            model_a_name=tree_shap_label,
+                            model_b_name=f"TabPFNv3_{tp_target_key[1]}",
+                            output_path=table_dir / "shap_model_concordance.csv",
+                        )
+                except Exception as e:
+                    logger.warning(f"Opt-in TabPFNv3 PermutationSHAP notice: {e}")
+            else:
+                logger.info("Opt-in TabPFNv3 SHAP requested, but no trained TabPFNv3 model is active.")
 
         logger.info(
             f"Benchmark complete. Nested CV Champion: {champion_info['candidate']} "
@@ -621,95 +793,153 @@ class MasterPipeline:
 
     def _tune_on_inner_holdout_split(
         self,
-        train_df: pd.DataFrame,
+        X_train_raw_clean: pd.DataFrame,
+        y_train_raw_clean: pd.Series,
         strategy: str,
-        cat_reg: Any,
         tuner: NestedModelTunerSelector,
         seed: int,
     ) -> Dict[str, Dict[str, Any]]:
         """
-        Leakage-free inner 80/20 stratified tuning strictly inside `train_selected.parquet`
-        for classic oversampling baselines (SMOTE-NC / CTGAN).
-        Fits oversampler and real-cohort FeatureEncoderScaler strictly on the 80% inner training rows.
+        C06 (Option A): Leakage-free inner 80/20 stratified tuning strictly inside raw cleaned
+        `train.parquet` for classic oversampling baselines (SMOTE-NC / CTGAN).
+        Fits FeatureSelector -> NativeImputer -> DatasetBalancer -> FeatureEncoderScaler (with
+        C05 OOF parity) strictly on the 80% inner training split, and fits optimal decision
+        thresholds strictly on the 20% inner validation split.
         """
-        from src.evaluation.tuning import SplitArtifact
-
+        feat_sel_cfg = self.feat_cfg["selection"]
         enc_cfg = self.feat_cfg["encoding"]
         prep_cfg = self.feat_cfg["preprocessing"]
         tune_cfg = self.model_cfg.get("tuning", {})
         inner_val_ratio = float(tune_cfg.get("inner_val_ratio", 0.20))
 
-        X_all = train_df.drop(columns=["target"]).reset_index(drop=True)
-        y_all = train_df["target"].astype(int).reset_index(drop=True)
+        X_all = X_train_raw_clean.reset_index(drop=True)
+        y_all = y_train_raw_clean.astype(int).reset_index(drop=True)
 
         sss = StratifiedShuffleSplit(n_splits=1, test_size=inner_val_ratio, random_state=seed)
         in_tr_idx, in_val_idx = next(sss.split(X_all, y_all))
 
-        inner_tr_df = train_df.iloc[in_tr_idx].reset_index(drop=True)
-        X_in_tr_real = inner_tr_df.drop(columns=["target"])
-        y_in_tr_real = inner_tr_df["target"].astype(int)
-        X_in_val = X_all.iloc[in_val_idx].reset_index(drop=True)
+        X_in_tr_raw = X_all.iloc[in_tr_idx].reset_index(drop=True)
+        y_in_tr = y_all.iloc[in_tr_idx].reset_index(drop=True)
+        X_in_val_raw = X_all.iloc[in_val_idx].reset_index(drop=True)
         y_in_val = y_all.iloc[in_val_idx].reset_index(drop=True)
 
+        has_meta = bool(
+            self.explorer is not None
+            and getattr(self.explorer, "dictionary", None)
+            and len(self.explorer.dictionary) > 0
+        )
+
+        # 1. FeatureSelector strictly on 80% inner training split
+        sel_inner = FeatureSelector(
+            target_k=min(int(feat_sel_cfg["target_k"]), X_in_tr_raw.shape[1]),
+            max_missing_ratio=float(feat_sel_cfg["max_missing_ratio"]),
+            variance_threshold=float(feat_sel_cfg["variance_threshold"]),
+            method=feat_sel_cfg.get("method", "hybrid_importance"),
+            random_state=seed + 101,
+        )
+        sel_inner.fit(X_in_tr_raw, y_in_tr, metadata_explorer=self.explorer if has_meta else None)
+        X_in_tr_sel = sel_inner.transform(X_in_tr_raw)
+        X_in_val_sel = sel_inner.transform(X_in_val_raw)
+        inner_cat = categorize_pisa_features(X_in_tr_sel, self.explorer) if has_meta else None
+
+        # 2. NativeImputer strictly on 80% inner training split
+        imp_inner = NativeImputer(
+            categorization=inner_cat,
+            numerical_strategy=prep_cfg.get("numerical_imputer", "median"),
+            nominal_missing_token=prep_cfg.get("nominal_missing_token", "MISSING"),
+        )
+        X_in_tr_imp = imp_inner.fit_transform(X_in_tr_sel)
+        X_in_val_imp = imp_inner.transform(X_in_val_sel)
+
+        # 3. Oversampler strictly on 80% inner training split
+        inner_tr_df = X_in_tr_imp.copy()
+        inner_tr_df["target"] = y_in_tr.values
         inner_balancer = self._build_baseline_balancer(strategy=strategy, seed=seed + 101)
         inner_bal_df = inner_balancer.balance_training_data(
             train_df=inner_tr_df,
             target_col="target",
             output_path=None,
             force=True,
-            categorization=cat_reg,
+            categorization=inner_cat,
             save_diagnostics=False,
         )
-        drop_cols = [c for c in ["target", "is_synthetic"] if c in inner_bal_df.columns]
-        X_in_bal = inner_bal_df.drop(columns=drop_cols)[list(X_in_tr_real.columns)]
-        y_in_bal = inner_bal_df["target"].astype(int)
+        syn_inner = inner_bal_df[inner_bal_df["is_synthetic"] == 1]
+        X_in_syn_imp = syn_inner[list(X_in_tr_imp.columns)].reset_index(drop=True)
+        y_in_syn = syn_inner["target"].astype(int).reset_index(drop=True)
 
+        # 4. FeatureEncoderScaler with C05 Alt A OOF balanced-row parity
         enc_inner = FeatureEncoderScaler(
             categorical_strategy=enc_cfg["categorical_strategy"],
             scaler_type=prep_cfg["scaler"],
             target_encoder_smoothing=enc_cfg["target_encoder_smoothing"],
-            categorization=cat_reg,
+            categorization=inner_cat,
+            random_state=seed + 101,
         )
-        X_in_real_enc = enc_inner.fit_transform(X_in_tr_real, y_in_tr_real)
-        X_in_bal_enc = enc_inner.transform(X_in_bal)
-        X_in_val_enc = enc_inner.transform(X_in_val)
+        X_in_real_enc, y_in_real_c, X_in_bal_enc, y_in_bal_c = encode_balanced_with_oof_parity(
+            encoder=enc_inner,
+            X_real_imp=X_in_tr_imp,
+            y_real=y_in_tr,
+            X_syn_imp=X_in_syn_imp,
+            y_syn=y_in_syn,
+            random_state=seed + 101,
+        )
+        X_in_val_enc = enc_inner.transform(X_in_val_imp)
 
         split_art = SplitArtifact(
             split_id=f"holdout_inner_{strategy}",
             X_tr_unbal=X_in_real_enc,
-            y_tr_unbal=y_in_tr_real,
+            y_tr_unbal=y_in_real_c,
             X_tr_bal=X_in_bal_enc,
-            y_tr_bal=y_in_bal,
+            y_tr_bal=y_in_bal_c,
             X_val=X_in_val_enc,
             y_val=y_in_val,
-            selected_features=list(X_in_tr_real.columns),
+            selected_features=list(X_in_tr_imp.columns),
             n_nominal=len(enc_inner.nominal_cols_),
             n_numerical=len(enc_inner.numerical_cols_),
         )
 
         tuned_map: Dict[str, Dict[str, Any]] = {}
         for m_key in ("random_forest", "xgboost"):
+            study_seed = seed + (31 if strategy == "smote_nc" else 67)
             best_params, best_score, n_trials_run = tuner._optimize_on_inner_splits(
                 model_name=m_key,
                 regime="balanced",
                 inner_splits=[split_art],
-                study_seed=seed + (31 if strategy == "smote_nc" else 67),
+                study_seed=study_seed,
+            )
+            inner_probs = tuner._predict_proba_on_split(
+                model_name=m_key,
+                regime="balanced",
+                params=best_params,
+                split=split_art,
+                seed=study_seed,
+            )
+            opt_thresh, _ = find_optimal_threshold(
+                y_in_val.values,
+                inner_probs,
+                metric=tuner.primary_metric
+                if tuner.primary_metric in ("f1_high_performing", "balanced_accuracy")
+                else "f1_high_performing",
             )
             tuned_map[m_key] = {
                 "best_params": best_params,
                 "inner_val_primary_score": best_score,
+                "optimal_threshold": opt_thresh,
                 "n_trials": n_trials_run,
+                "tuning_protocol": "leakage_free_inner_80_20_split_on_raw_train",
             }
             logger.info(
                 f"[Inner Holdout Tuning | {REGIME_DISPLAY_NAMES[strategy]} | {MODEL_DISPLAY_NAMES[m_key]}] "
-                f"best {tuner.primary_metric}={best_score:.4f} ({n_trials_run} trials): {best_params}"
+                f"best {tuner.primary_metric}={best_score:.4f} (opt_thresh={opt_thresh:.2f}, {n_trials_run} trials): {best_params}"
             )
         return tuned_map
 
     def _evaluate_baseline_oversamplers_holdout(
         self,
         train_df: pd.DataFrame,
-        X_train_unbal: pd.DataFrame,
+        X_train_raw_clean: pd.DataFrame,
+        y_train_raw_clean: pd.Series,
+        X_train_unbal_enc: pd.DataFrame,
         y_train_unbal: pd.Series,
         X_test_enc: pd.DataFrame,
         y_test: pd.Series,
@@ -725,9 +955,9 @@ class MasterPipeline:
         force: bool = False,
     ) -> Tuple[List[Dict[str, Any]], Dict[tuple, tuple]]:
         """
-        Generate/load SMOTE-NC and CTGAN balanced training splits strictly from `train_selected.parquet`,
-        tune RF/XGB via leakage-free inner 80/20 split inside `train_selected.parquet`, refit on 100%
-        balanced training data encoded via `encoder_real`, and evaluate ONCE on vaulted `test_selected.parquet`.
+        Generate/load SMOTE-NC and CTGAN balanced training splits from `train_selected.parquet`,
+        tune RF/XGB via leakage-free inner 80/20 split strictly on raw cleaned `train.parquet`,
+        refit on 100% balanced training data with C05 OOF parity, and evaluate ONCE on `test_selected.parquet`.
         """
         cfg_d = self.config["data"]
         baseline_paths = {
@@ -757,16 +987,21 @@ class MasterPipeline:
                 save_diagnostics=False,
             )
 
-            drop_cols = [c for c in ["target", "is_synthetic"] if c in bal_df.columns]
-            X_bal_raw = bal_df.drop(columns=drop_cols)[feature_order]
-            y_bal = bal_df["target"].astype(int)
-            X_bal_enc = encoder_real.transform(X_bal_raw)
+            X_bal_enc, y_bal = self._encode_holdout_balanced_with_oof_parity(
+                encoder_real=encoder_real,
+                X_train_unbal_enc=X_train_unbal_enc,
+                y_train_unbal=y_train_unbal,
+                balanced_df=bal_df,
+                feature_order=feature_order,
+                target_col="target",
+                random_state=seed,
+            )
 
             if strat_key not in saved_hp or force:
                 saved_hp[strat_key] = self._tune_on_inner_holdout_split(
-                    train_df=train_df,
+                    X_train_raw_clean=X_train_raw_clean,
+                    y_train_raw_clean=y_train_raw_clean,
                     strategy=strat_key,
-                    cat_reg=cat_reg,
                     tuner=tuner,
                     seed=seed,
                 )
@@ -775,35 +1010,26 @@ class MasterPipeline:
                 base_cfg = dict(classifier_cfgs.get(m_key, {}))
                 tuned_info = saved_hp.get(strat_key, {}).get(m_key, {})
                 tuned_params = tuned_info.get("best_params", {}) if isinstance(tuned_info, dict) else {}
-                fit_params = dict(base_cfg)
-                fit_params.update(tuned_params)
-                fit_params["random_state"] = seed
+                opt_thresh = float(tuned_info.get("optimal_threshold", 0.50)) if isinstance(tuned_info, dict) else 0.50
 
-                disp_name = f"{MODEL_DISPLAY_NAMES[m_key]} ({REGIME_DISPLAY_NAMES[strat_key]})"
-                logger.info(f"--- Holdout Baseline Refit & Vaulted Test Eval: {disp_name} ---")
-
-                if m_key == "random_forest":
-                    clf_obj, y_pred, y_prob, _ = train_random_forest(
-                        X_train=X_bal_enc, y_train=y_bal, X_test=X_test_enc, **fit_params
-                    )
-                elif m_key == "xgboost":
-                    clf_obj, y_pred, y_prob = train_xgboost(
-                        X_train=X_bal_enc, y_train=y_bal, X_test=X_test_enc, **fit_params
-                    )
-                elif m_key == "tabpfn":
-                    clf_obj, y_pred, y_prob = train_tabpfn(
-                        X_train=X_bal_enc, y_train=y_bal, X_test=X_test_enc, **fit_params
-                    )
-                else:
+                clf_obj, y_pred, y_prob, m_row = self._fit_and_eval_holdout_model(
+                    m_key=m_key,
+                    reg_key=strat_key,
+                    X_tr_fit=X_bal_enc,
+                    y_tr_fit=y_bal,
+                    X_test_enc=X_test_enc,
+                    y_test=y_test,
+                    base_cfg=base_cfg,
+                    tuned_params=tuned_params,
+                    resolved_mode=resolved_mode,
+                    tuning_source="inner_holdout_tpe" if tuned_params else "config_default",
+                    is_champion=False,
+                    optimal_threshold=opt_thresh,
+                    seed=seed,
+                )
+                if clf_obj is None or y_pred is None or y_prob is None or m_row is None:
                     continue
 
-                if clf_obj is None or y_pred is None or y_prob is None:
-                    continue
-
-                m_row = evaluate_predictions(y_test.values, y_pred, y_prob, model_name=disp_name)
-                m_row["selection_mode"] = resolved_mode
-                m_row["tuning_source"] = "inner_holdout_tpe" if tuned_params else "config_default"
-                m_row["is_cv_selected_champion"] = False
                 rows.append(m_row)
                 preds_map[(m_key, strat_key)] = (y_pred, y_prob)
 
@@ -812,6 +1038,19 @@ class MasterPipeline:
             json.dump(saved_hp, f, indent=2, default=str)
         logger.info(f"Saved baseline oversampler hyperparameters to: {baseline_hp_path}")
         return rows, preds_map
+
+    @staticmethod
+    def _recompute_table_holm_columns(df: pd.DataFrame) -> pd.DataFrame:
+        """Re-apply Holm-Bonferroni adjustment across the full concatenated holdout comparison table."""
+        out = df.copy()
+        for raw_col, holm_col in (
+            ("bootstrap_p_two_sided", "bootstrap_p_holm"),
+            ("mcnemar_exact_pvalue", "mcnemar_pvalue_holm"),
+            ("wilcoxon_pvalue", "wilcoxon_pvalue_holm"),
+        ):
+            if raw_col in out.columns:
+                out[holm_col] = holm_bonferroni_adjust(out[raw_col].to_numpy(dtype=np.float64))
+        return out
 
     def _save_holdout_statistical_tables(
         self,
@@ -823,10 +1062,11 @@ class MasterPipeline:
     ) -> None:
         """
         Persist vaulted test-set statistical inference tables (Exact McNemar + Paired Stratified Bootstrap
-        + Paired Wilcoxon Signed-Rank on independent student-level squared errors):
+        + Paired Wilcoxon Signed-Rank on dedicated Brier Score rows + Holm-Bonferroni adjustments):
         1. `holdout_statistical_tests.csv`: Primary comparison (Unbalanced vs. TabRep Balanced).
         2. `holdout_baseline_comparisons.csv`: Pairwise comparisons involving SMOTE-NC and CTGAN.
         """
+        table_dir.mkdir(parents=True, exist_ok=True)
         primary_frames: List[pd.DataFrame] = []
         for m_key in holdout_models:
             if (m_key, "unbalanced") in preds_store and (m_key, "balanced") in preds_store:
@@ -848,7 +1088,7 @@ class MasterPipeline:
                     )
                 )
         if primary_frames:
-            primary_df = pd.concat(primary_frames, ignore_index=True)
+            primary_df = self._recompute_table_holm_columns(pd.concat(primary_frames, ignore_index=True))
             out_primary = table_dir / "holdout_statistical_tests.csv"
             primary_df.to_csv(out_primary, index=False)
             logger.info(f"Saved held-out Exact McNemar, Bootstrap & Wilcoxon table to: {out_primary}")
@@ -881,156 +1121,7 @@ class MasterPipeline:
                         )
                     )
         if comp_frames:
-            comp_df = pd.concat(comp_frames, ignore_index=True)
+            comp_df = self._recompute_table_holm_columns(pd.concat(comp_frames, ignore_index=True))
             out_comp = table_dir / "holdout_baseline_comparisons.csv"
             comp_df.to_csv(out_comp, index=False)
             logger.info(f"Saved held-out baseline pairwise statistical comparison table to: {out_comp}")
-
-    def run_holdout_baselines_and_wilcoxon(self, force: bool = False) -> pd.DataFrame:
-        """
-        Fast holdout-only refresh reusing cached Nested CV hyperparameters (`best_hyperparameters.json`)
-        and cached TabRep balanced training data (`train_balanced_tabrep.parquet`) to add SMOTE-NC & CTGAN
-        rows to Table I (`benchmark_results.csv`) and compute Wilcoxon + McNemar + Bootstrap holdout tables
-        without altering existing Nested CV results, ROC/PR curves, confusion matrices, or SHAP figures.
-        """
-        table_dir = Path(self.config["outputs"]["tables_dir"])
-        processed_dir = Path(self.config["data"]["processed_dir"])
-        hp_path = table_dir / "best_hyperparameters.json"
-        if not hp_path.exists():
-            raise FileNotFoundError(f"Missing cached Nested CV hyperparameters: {hp_path}")
-
-        with open(hp_path, "r", encoding="utf-8") as f:
-            hp_payload = json.load(f)
-
-        champion_info = hp_payload["champion"]
-        canonical_params_map: Dict[tuple, Dict[str, Any]] = {}
-        for m_key, reg_dict in hp_payload.get("candidates", {}).items():
-            for reg_key, info in reg_dict.items():
-                canonical_params_map[(m_key, reg_key)] = info.get("canonical_deploy_params", {})
-
-        train_df = pd.read_parquet(processed_dir / "train_selected.parquet")
-        test_df = pd.read_parquet(processed_dir / "test_selected.parquet")
-        balanced_df = pd.read_parquet(self.config["data"]["train_balanced_parquet"])
-
-        X_train_unbal = train_df.drop(columns=["target"])
-        y_train_unbal = train_df["target"].astype(int)
-        X_test = test_df.drop(columns=["target"])
-        y_test = test_df["target"].astype(int)
-        drop_cols = [c for c in ["target", "is_synthetic"] if c in balanced_df.columns]
-        X_train_bal = balanced_df.drop(columns=drop_cols)
-        y_train_bal = balanced_df["target"].astype(int)
-
-        feature_order = [c for c in X_train_unbal.columns if c in X_train_bal.columns]
-        X_train_unbal = X_train_unbal[feature_order]
-        X_train_bal = X_train_bal[feature_order]
-        X_test = X_test[feature_order]
-
-        cat_reg = categorize_pisa_features(X_train_unbal, self.explorer)
-        self.cat_registry_ = cat_reg
-
-        enc_cfg = self.feat_cfg["encoding"]
-        prep_cfg = self.feat_cfg["preprocessing"]
-        encoder_real = FeatureEncoderScaler(
-            categorical_strategy=enc_cfg["categorical_strategy"],
-            scaler_type=prep_cfg["scaler"],
-            target_encoder_smoothing=enc_cfg["target_encoder_smoothing"],
-            categorization=cat_reg,
-        )
-        X_train_unbal_enc = encoder_real.fit_transform(X_train_unbal, y_train_unbal)
-        X_train_bal_enc = encoder_real.transform(X_train_bal)
-        X_test_enc = encoder_real.transform(X_test)
-
-        seed = int(self.config["execution"]["seed"])
-        use_gpu = bool(self.config["execution"].get("use_gpu", True))
-        classifier_cfgs = {k: dict(v) for k, v in self.model_cfg["classifiers"].items()}
-        if not use_gpu and "tabpfn" in classifier_cfgs:
-            classifier_cfgs["tabpfn"]["device"] = "cpu"
-
-        holdout_models = ["random_forest", "xgboost"]
-        if is_tabpfn_available(require_token=True):
-            holdout_models.append("tabpfn")
-
-        sel_cfg = self.model_cfg.get("selection", {})
-        tune_cfg = self.model_cfg.get("tuning", {})
-        tuner = NestedModelTunerSelector(
-            mode="auto",
-            regime="both",
-            primary_metric=sel_cfg.get("primary_metric", "f1_high_performing"),
-            tie_breakers=sel_cfg.get("tie_breakers", ["balanced_accuracy", "pr_auc", "roc_auc"]),
-            strategy=tune_cfg.get("strategy", "tpe"),
-            n_trials_by_model=tune_cfg.get("n_trials", {"random_forest": 20, "xgboost": 25, "tabpfn": 30}),
-            classifier_configs=classifier_cfgs,
-            random_state=seed,
-        )
-
-        set_seed(seed)
-        results: List[Dict[str, Any]] = []
-        preds_store: Dict[tuple, tuple] = {}
-
-        for m_key in holdout_models:
-            base_cfg = dict(classifier_cfgs.get(m_key, {}))
-            for reg_key in ("unbalanced", "balanced"):
-                X_tr_fit = X_train_unbal_enc if reg_key == "unbalanced" else X_train_bal_enc
-                y_tr_fit = y_train_unbal if reg_key == "unbalanced" else y_train_bal
-                tuned_params = canonical_params_map.get((m_key, reg_key), {})
-                fit_params = dict(base_cfg)
-                fit_params.update(tuned_params)
-                fit_params["random_state"] = seed
-
-                disp_name = f"{MODEL_DISPLAY_NAMES[m_key]} ({REGIME_DISPLAY_NAMES[reg_key]})"
-                logger.info(f"--- Holdout Core Refit & Vaulted Test Eval: {disp_name} ---")
-                if m_key == "random_forest":
-                    clf_obj, y_pred, y_prob, _ = train_random_forest(
-                        X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
-                    )
-                elif m_key == "xgboost":
-                    clf_obj, y_pred, y_prob = train_xgboost(
-                        X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
-                    )
-                elif m_key == "tabpfn":
-                    clf_obj, y_pred, y_prob = train_tabpfn(
-                        X_train=X_tr_fit, y_train=y_tr_fit, X_test=X_test_enc, **fit_params
-                    )
-                else:
-                    continue
-
-                if clf_obj is None or y_pred is None or y_prob is None:
-                    continue
-
-                is_champ = champion_info["model_key"] == m_key and champion_info["regime"] == reg_key
-                m_row = evaluate_predictions(y_test.values, y_pred, y_prob, model_name=disp_name)
-                m_row["selection_mode"] = "auto"
-                m_row["tuning_source"] = "nested_cv" if (m_key, reg_key) in canonical_params_map else "config_default"
-                m_row["is_cv_selected_champion"] = bool(is_champ)
-                results.append(m_row)
-                preds_store[(m_key, reg_key)] = (y_pred, y_prob)
-
-        baseline_rows, baseline_preds = self._evaluate_baseline_oversamplers_holdout(
-            train_df=train_df,
-            X_train_unbal=X_train_unbal,
-            y_train_unbal=y_train_unbal,
-            X_test_enc=X_test_enc,
-            y_test=y_test,
-            feature_order=feature_order,
-            cat_reg=cat_reg,
-            encoder_real=encoder_real,
-            holdout_models=holdout_models,
-            classifier_cfgs=classifier_cfgs,
-            tuner=tuner,
-            resolved_mode="auto",
-            table_dir=table_dir,
-            seed=seed,
-            force=force,
-        )
-        results.extend(baseline_rows)
-        preds_store.update(baseline_preds)
-
-        res_df = format_metrics_table(results, output_path=str(table_dir / "benchmark_results.csv"))
-        self._save_holdout_statistical_tables(
-            y_test=y_test,
-            holdout_models=holdout_models,
-            preds_store=preds_store,
-            table_dir=table_dir,
-            seed=seed,
-        )
-        return res_df

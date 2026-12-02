@@ -9,8 +9,8 @@ diffusion:
     dropout: 0.0
     activation: "relu"
   training:
-    epochs: 600                   # Full training split synthesis (~49s on RTX 2060 Max-Q)
-    cv_epochs: 500                # Intra-fold CV synthesis (~41s per split)
+    epochs: 600                   # Full training split synthesis
+    cv_epochs: 500                # Intra-fold CV synthesis
     batch_size: 512
     learning_rate: 0.001
     weight_decay: 0.0005          # Official TabRep-Flow Adam weight decay (5e-4)
@@ -20,7 +20,7 @@ diffusion:
     solver: "heun"                # Second-order midpoint/Heun ODE integrator
 
 baseline_oversamplers:
-  enabled: true                   # Holdout benchmark table comparison ONLY (no fidelity/ROC/PR/CM/SHAP clutter)
+  enabled: true                   # Evaluated on holdout benchmark and pairwise statistical tables
   smote_nc:
     k_neighbors: 5
   ctgan:
@@ -54,7 +54,7 @@ classifiers:
 
   tabpfn:
     device: "auto"
-    n_estimators: 4               # Safe <=6.4 GB VRAM ensemble size for N~8k-13k x 100
+    n_estimators: 4               # Ensemble size for in-context tabular inference
     softmax_temperature: 0.9
     average_before_softmax: false
     balance_probabilities: false
@@ -74,7 +74,7 @@ selection:
 tuning:
   strategy: "tpe"                 # 'tpe' (Optuna Multivariate TPE), 'random', or 'none' (--no-tune)
   outer_cv_folds: 5
-  inner_cv_folds: 1               # 1 = stratified 80/20 inner split inside each outer training fold
+  inner_cv_folds: 3               # 3 = 5x3 Nested CV (StratifiedKFold inner splits inside each outer training fold)
   inner_val_ratio: 0.20
   n_trials:
     random_forest: 20
@@ -86,6 +86,13 @@ tuning:
     average_before_softmax: [false, true]
 
 validation:
-  cv_folds: 5
-  random_state: 42
-  evaluate_tabpfn_cv: false       # Set true (or pass --mode manual --model tabpfn) on GPU servers
+  evaluate_tabpfn_cv: false       # Set true (or pass --mode manual --model tabpfn) when running TabPFN inside CV
+
+explainability:
+  tabpfn_shap:
+    enabled: false                # Opt-in cached two-tier PermutationExplainer for holdout TabPFNv3
+    background_samples: 50
+    eval_samples: 120
+    max_evals: 601
+    waterfall_max_evals: 2001
+    batch_size: 512

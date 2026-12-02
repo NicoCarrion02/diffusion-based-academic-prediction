@@ -6,7 +6,7 @@ from .tabrep_adapter import (
     psk2cat,
     set_seed,
 )
-from .balancer import DatasetBalancer
+from .balancer import DatasetBalancer, balance_fold_data
 
 __all__ = [
     "TabRepDiffusionModel",
@@ -16,4 +16,5 @@ __all__ = [
     "psk2cat",
     "set_seed",
     "DatasetBalancer",
+    "balance_fold_data",
 ]

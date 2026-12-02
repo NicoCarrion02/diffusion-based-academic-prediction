@@ -18,11 +18,45 @@ from sklearn.metrics import (
     f1_score,
     brier_score_loss,
     confusion_matrix,
-    classification_report,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def compute_binary_metrics(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    y_prob: np.ndarray,
+) -> Dict[str, Any]:
+    """Compute full thresholded and threshold-free binary classification metrics without logging noise."""
+    yt = np.asarray(y_true, dtype=int)
+    yp = np.asarray(y_pred, dtype=int)
+    pr = np.asarray(y_prob, dtype=np.float64)
+
+    cm = confusion_matrix(yt, yp, labels=[0, 1])
+    tn, fp, fn, tp = cm.ravel()
+
+    specificity = float(tn / (tn + fp)) if (tn + fp) > 0 else 0.0
+    has_both_classes = len(np.unique(yt)) >= 2
+
+    return {
+        "roc_auc": float(roc_auc_score(yt, pr)) if has_both_classes else float("nan"),
+        "pr_auc": float(average_precision_score(yt, pr)) if has_both_classes else float("nan"),
+        "accuracy": float(accuracy_score(yt, yp)),
+        "balanced_accuracy": float(balanced_accuracy_score(yt, yp)),
+        "f1_macro": float(f1_score(yt, yp, average="macro", zero_division=0)),
+        "f1_high_performing": float(f1_score(yt, yp, pos_label=1, zero_division=0)),
+        "recall_high_performing": float(recall_score(yt, yp, pos_label=1, zero_division=0)),
+        "precision_high_performing": float(precision_score(yt, yp, pos_label=1, zero_division=0)),
+        "specificity": specificity,
+        "f1_low_performing": float(f1_score(yt, yp, pos_label=0, zero_division=0)),
+        "recall_low_performing": float(recall_score(yt, yp, pos_label=0, zero_division=0)),
+        "brier_score": float(brier_score_loss(yt, pr)),
+        "tp": int(tp),
+        "fp": int(fp),
+        "tn": int(tn),
+        "fn": int(fn),
+    }
 
 
 def evaluate_predictions(
@@ -31,35 +65,9 @@ def evaluate_predictions(
     y_prob: np.ndarray,
     model_name: str = "Model",
 ) -> Dict[str, Any]:
-    """Calculate complete classification metrics suite."""
-    y_true = np.asarray(y_true).astype(int)
-    y_pred = np.asarray(y_pred).astype(int)
-    y_prob = np.asarray(y_prob).astype(float)
-
-    cm = confusion_matrix(y_true, y_pred)
-    tn, fp, fn, tp = cm.ravel() if cm.shape == (2, 2) else (0, 0, 0, 0)
-
-    specificity = float(tn / (tn + fp)) if (tn + fp) > 0 else 0.0
-
-    metrics = {
-        "model": model_name,
-        "roc_auc": float(roc_auc_score(y_true, y_prob)),
-        "pr_auc": float(average_precision_score(y_true, y_prob)),
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
-        "f1_macro": float(f1_score(y_true, y_pred, average="macro")),
-        "f1_high_performing": float(f1_score(y_true, y_pred, pos_label=1)),
-        "recall_high_performing": float(recall_score(y_true, y_pred, pos_label=1)),
-        "precision_high_performing": float(precision_score(y_true, y_pred, pos_label=1, zero_division=0)),
-        "specificity": specificity,
-        "f1_low_performing": float(f1_score(y_true, y_pred, pos_label=0)),
-        "recall_low_performing": float(recall_score(y_true, y_pred, pos_label=0)),
-        "brier_score": float(brier_score_loss(y_true, y_prob)),
-        "tp": int(tp),
-        "fp": int(fp),
-        "tn": int(tn),
-        "fn": int(fn),
-    }
+    """Calculate complete classification metrics suite and log a formatted summary."""
+    metrics: Dict[str, Any] = {"model": model_name}
+    metrics.update(compute_binary_metrics(y_true, y_pred, y_prob))
 
     logger.info(
         f"[{model_name}] ROC-AUC: {metrics['roc_auc']:.4f} | "

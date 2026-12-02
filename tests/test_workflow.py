@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 import torch
 from imblearn.over_sampling import SMOTENC  # noqa: F401  # pre-import before heavy matplotlib/shap DLL loading on Windows
+from sklearn.model_selection import train_test_split
 
 from run import build_arg_parser
 from src.data.metadata_explorer import PISAMetadataExplorer
@@ -48,7 +49,7 @@ from src.features.preprocessor import (
     NativeImputer,
 )
 from src.features.selector import FeatureSelector
-from src.models.classifiers.baseline_comparisons import train_xgboost
+from src.models.classifiers.xgboost_classifier import train_xgboost
 from src.models.classifiers.random_forest import train_random_forest
 from src.models.classifiers.tabpfn_classifier import (
     has_tabpfn_auth_token,
@@ -63,129 +64,50 @@ from src.models.diffusion.tabrep_adapter import (
 )
 
 
+def _var_meta(
+    name: str,
+    label: str,
+    variable_type: str,
+    storage_type: str = "double",
+    format_name: Any = None,
+    categories: Dict[str, str] = None,
+    missing_codes: Dict[str, str] = None,
+) -> Dict[str, Any]:
+    return {
+        "name": name,
+        "label": label,
+        "variable_type": variable_type,
+        "storage_type": storage_type,
+        "storage_width": 8,
+        "format_name": format_name,
+        "categories": dict(categories or {}),
+        "missing_codes": dict(missing_codes or {}),
+    }
+
+
 def _build_fallback_metadata_dict() -> Dict[str, Dict[str, Any]]:
     """Minimal authoritative OECD schema dictionary for cold-clone unit testing without raw SAS files."""
-    return {
-        "ESCS": {
-            "name": "ESCS",
-            "label": "Index of economic, social and cultural status",
-            "variable_type": "continuous_scale",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "ESCSF",
-            "categories": {},
-            "missing_codes": {"99": "Missing"},
-        },
-        "HOMEPOS": {
-            "name": "HOMEPOS",
-            "label": "Home possessions",
-            "variable_type": "continuous_scale",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "HOMEPOSF",
-            "categories": {},
-            "missing_codes": {"99": "Missing"},
-        },
-        "HISEI": {
-            "name": "HISEI",
-            "label": "Highest parental occupational status",
-            "variable_type": "continuous_scale",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "HISEIF",
-            "categories": {},
-            "missing_codes": {"999": "Missing"},
-        },
-        "MATHEFF": {
-            "name": "MATHEFF",
-            "label": "Mathematics self-efficacy",
-            "variable_type": "continuous_scale",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "MATHEFFF",
-            "categories": {},
-            "missing_codes": {"99": "Missing"},
-        },
-        "ANXMAT": {
-            "name": "ANXMAT",
-            "label": "Mathematics anxiety",
-            "variable_type": "continuous_scale",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "ANXMATF",
-            "categories": {},
-            "missing_codes": {"99": "Missing"},
-        },
-        "ST004D01T": {
-            "name": "ST004D01T",
-            "label": "Student Standardized Gender",
-            "variable_type": "binary",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "ST004F",
-            "categories": {"1": "Female", "2": "Male"},
-            "missing_codes": {"9": "Missing"},
-        },
-        "REPEAT": {
-            "name": "REPEAT",
-            "label": "Grade repetition",
-            "variable_type": "binary",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": "REPEATF",
-            "categories": {"0": "Did not repeat", "1": "Repeated"},
-            "missing_codes": {"9": "Missing"},
-        },
-        "PROGN": {
-            "name": "PROGN",
-            "label": "Unique national study programme code",
-            "variable_type": "nominal",
-            "storage_type": "string",
-            "storage_width": 8,
-            "format_name": "$PROGNF",
-            "categories": {"1": "Prog 1", "2": "Prog 2", "3": "Prog 3"},
-            "missing_codes": {},
-        },
-        "LANGN": {
-            "name": "LANGN",
-            "label": "Language spoken at home",
-            "variable_type": "nominal",
-            "storage_type": "string",
-            "storage_width": 8,
-            "format_name": "$LANGNF",
-            "categories": {"111": "Spanish", "313": "Other"},
-            "missing_codes": {},
-        },
-        "STRATUM": {
-            "name": "STRATUM",
-            "label": "Stratum ID",
-            "variable_type": "identifier_admin",
-            "storage_type": "string",
-            "storage_width": 8,
-            "format_name": "$STRATUMF",
-            "categories": {},
-            "missing_codes": {},
-        },
-        "PV1MATH": {
-            "name": "PV1MATH",
-            "label": "Plausible Value 1 in Mathematics",
-            "variable_type": "plausible_value",
-            "storage_type": "double",
-            "storage_width": 8,
-            "format_name": None,
-            "categories": {},
-            "missing_codes": {},
-        },
-    }
+    specs = [
+        _var_meta("ESCS", "Index of economic, social and cultural status", "continuous_scale", format_name="ESCSF", missing_codes={"99": "Missing"}),
+        _var_meta("HOMEPOS", "Home possessions", "continuous_scale", format_name="HOMEPOSF", missing_codes={"99": "Missing"}),
+        _var_meta("HISEI", "Highest parental occupational status", "continuous_scale", format_name="HISEIF", missing_codes={"999": "Missing"}),
+        _var_meta("MATHEFF", "Mathematics self-efficacy", "continuous_scale", format_name="MATHEFFF", missing_codes={"99": "Missing"}),
+        _var_meta("ANXMAT", "Mathematics anxiety", "continuous_scale", format_name="ANXMATF", missing_codes={"99": "Missing"}),
+        _var_meta("ST004D01T", "Student Standardized Gender", "binary", format_name="ST004F", categories={"1": "Female", "2": "Male"}, missing_codes={"9": "Missing"}),
+        _var_meta("REPEAT", "Grade repetition", "binary", format_name="REPEATF", categories={"0": "Did not repeat", "1": "Repeated"}, missing_codes={"9": "Missing"}),
+        _var_meta("PROGN", "Unique national study programme code", "nominal", storage_type="string", format_name="$PROGNF", categories={"1": "Prog 1", "2": "Prog 2", "3": "Prog 3"}),
+        _var_meta("LANGN", "Language spoken at home", "nominal", storage_type="string", format_name="$LANGNF", categories={"111": "Spanish", "313": "Other"}),
+        _var_meta("STRATUM", "Stratum ID", "identifier_admin", storage_type="string", format_name="$STRATUMF"),
+        _var_meta("PV1MATH", "Plausible Value 1 in Mathematics", "plausible_value"),
+    ]
+    return {entry["name"]: entry for entry in specs}
 
 
 @pytest.fixture(scope="session")
 def metadata_explorer():
+    """Deterministic metadata fixture decoupled from host disk caches."""
     explorer = PISAMetadataExplorer()
-    if os.path.exists(explorer.cache_path):
-        explorer.build_dictionary()
-    else:
-        explorer.dictionary = _build_fallback_metadata_dict()
+    explorer.dictionary = _build_fallback_metadata_dict()
     return explorer
 
 
@@ -390,8 +312,10 @@ def test_official_tabrep_flow_fidelity_and_adaptations(synthetic_pisa_data, meta
     num_norm, cat_idx = enc_snap.transform(f_unseen)
     assert num_norm.shape[0] == len(features)
 
-    # Perturb discrete latent coordinates and verify snap_discrete_levels=True vs False
+    # Perturb discrete latent coordinates across the empirical CDF transition and verify snapping toggle
     noisy_norm = num_norm + 0.15
+    repeat_idx = enc_snap.num_cols.index("REPEAT")
+    noisy_norm[:, repeat_idx] = np.linspace(-2.0, 2.0, len(noisy_norm), dtype=noisy_norm.dtype)
     rec_snapped = enc_snap.inverse_transform(noisy_norm, cat_idx)
     assert set(rec_snapped["REPEAT"].unique()).issubset({0.0, 1.0})
 
@@ -399,6 +323,7 @@ def test_official_tabrep_flow_fidelity_and_adaptations(synthetic_pisa_data, meta
     enc_unsnapped.fit(features, categorization=reg)
     rec_unsnapped = enc_unsnapped.inverse_transform(noisy_norm, cat_idx)
     assert enc_unsnapped.is_fitted and rec_unsnapped.shape == features.shape
+    assert not set(rec_unsnapped["REPEAT"].unique()).issubset({0.0, 1.0})
 
     # 4. End-to-end mini TabRep-Flow synthesis
     model = TabRepDiffusionModel(
@@ -422,23 +347,30 @@ def test_official_tabrep_flow_fidelity_and_adaptations(synthetic_pisa_data, meta
 def test_classifiers_and_metrics(synthetic_pisa_data):
     X = synthetic_pisa_data[["ESCS", "HOMEPOS", "HISEI", "MATHEFF"]]
     y = synthetic_pisa_data["target"]
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.25, stratify=y, random_state=42
+    )
 
-    rf, y_pred, y_prob, imp = train_random_forest(X, y, X, n_estimators=10, max_depth=3)
-    assert len(y_pred) == len(y)
-    m = evaluate_predictions(y.values, y_pred, y_prob, model_name="TestRF")
+    rf, y_pred, y_prob = train_random_forest(X_train, y_train, X_test, n_estimators=10, max_depth=3)
+    assert len(y_pred) == len(y_test)
+    m = evaluate_predictions(y_test.values, y_pred, y_prob, model_name="TestRF")
     assert "roc_auc" in m and "specificity" in m
 
-    xgb, xgb_pred, xgb_prob = train_xgboost(X, y, X, n_estimators=10, max_depth=3)
-    if xgb is not None:
-        assert len(xgb_pred) == len(y)
+    xgb, xgb_pred, xgb_prob = train_xgboost(X_train, y_train, X_test, n_estimators=10, max_depth=3)
+    assert xgb is not None
+    assert len(xgb_pred) == len(y_test)
+    assert xgb_prob.shape == (len(y_test),)
 
 
 def test_shap_explanations(synthetic_pisa_data):
     X = synthetic_pisa_data[["ESCS", "HOMEPOS", "HISEI", "MATHEFF"]]
     y = synthetic_pisa_data["target"]
-    rf, _, _, _ = train_random_forest(X, y, X, n_estimators=10, max_depth=3)
-    explainer, shap_values = compute_shap_explanations(rf, X)
-    assert shap_values.shape == X.shape
+    X_train, X_test, y_train, _ = train_test_split(
+        X, y, test_size=0.25, stratify=y, random_state=42
+    )
+    rf, _, _ = train_random_forest(X_train, y_train, X_test, n_estimators=10, max_depth=3)
+    explainer, shap_values = compute_shap_explanations(rf, X_test)
+    assert shap_values.shape == X_test.shape
 
 
 def test_statistical_tests_nadeau_bengio_and_holdout(synthetic_pisa_data):
@@ -466,25 +398,36 @@ def test_statistical_tests_nadeau_bengio_and_holdout(synthetic_pisa_data):
         random_state=42,
         output_path=None,
     )
-    assert len(ht_df) == 6
+    assert len(ht_df) == 8
     assert {
         "bootstrap_ci95_low",
         "bootstrap_ci95_high",
+        "bootstrap_p_two_sided",
+        "bootstrap_p_holm",
         "mcnemar_exact_pvalue",
+        "mcnemar_pvalue_holm",
         "wilcoxon_statistic",
         "wilcoxon_pvalue",
+        "wilcoxon_pvalue_holm",
         "wilcoxon_scope",
     }.issubset(ht_df.columns)
+    assert (ht_df["bootstrap_p_two_sided"] >= 2.0 / (200 + 1) - 1e-12).all()
+    assert (ht_df["bootstrap_p_holm"] >= ht_df["bootstrap_p_two_sided"] - 1e-12).all()
     acc_row = ht_df[ht_df["metric"] == "Overall Accuracy"].iloc[0]
     rec_row = ht_df[ht_df["metric"] == "Recall (High Performing)"].iloc[0]
     f1_row = ht_df[ht_df["metric"] == "F1 (High Performing)"].iloc[0]
+    brier_row = ht_df[ht_df["metric"] == "Brier Score"].iloc[0]
+    brier_c1_row = ht_df[ht_df["metric"] == "Brier Score (Class 1)"].iloc[0]
     assert "Overall Accuracy" in acc_row["mcnemar_scope"]
     assert "Minority Recall" in rec_row["mcnemar_scope"]
     assert np.isnan(f1_row["mcnemar_exact_pvalue"])
-    assert 0.0 <= acc_row["wilcoxon_pvalue"] <= 1.0
-    assert 0.0 <= rec_row["wilcoxon_pvalue"] <= 1.0
-    assert "Class 1 subset" in rec_row["wilcoxon_scope"]
-    assert "Full test set" in acc_row["wilcoxon_scope"]
+    assert np.isnan(acc_row["wilcoxon_pvalue"])
+    assert np.isnan(rec_row["wilcoxon_pvalue"])
+    assert np.isnan(f1_row["wilcoxon_pvalue"])
+    assert 0.0 <= brier_row["wilcoxon_pvalue"] <= 1.0
+    assert 0.0 <= brier_c1_row["wilcoxon_pvalue"] <= 1.0
+    assert "Full test set" in brier_row["wilcoxon_scope"]
+    assert "Class 1 subset" in brier_c1_row["wilcoxon_scope"]
 
     # 3. Verify paired CV statistical inference table helper
     cv_table = compute_paired_cv_inference_table(
@@ -497,6 +440,8 @@ def test_statistical_tests_nadeau_bengio_and_holdout(synthetic_pisa_data):
     )
     assert len(cv_table) == 2
     assert "p_value_nadeau_bengio" in cv_table.columns
+    assert "p_value_nadeau_bengio_holm" in cv_table.columns
+    assert "significant_nadeau_bengio_holm_05" in cv_table.columns
     assert "p_value_ttest" in cv_table.columns
 
 
@@ -558,7 +503,7 @@ def test_nested_cv_manual_and_auto_modes(synthetic_pisa_data, metadata_explorer,
     sel_df = auto_res["selection_df"]
     assert len(sel_df) == 4  # {random_forest, xgboost} x {unbalanced, balanced}
     assert int(sel_df["is_selected_champion"].sum()) == 1
-    assert sel_df.iloc[0]["mean_f1_high_performing"] >= sel_df.iloc[-1]["mean_f1_high_performing"]
+    assert sel_df["mean_f1_high_performing"].is_monotonic_decreasing
     assert not auto_res["statistical_df"].empty
 
     with open(tmp_path / "auto_tables" / "best_hyperparameters.json", "r", encoding="utf-8") as f:
@@ -656,8 +601,11 @@ def test_plotting_unique_colors_and_dynamic_baseline(tmp_path, monkeypatch):
     assert len(set(roc_curve_colors)) == 6
     assert len(set(pr_curve_colors)) == 6
 
-    baseline_line = pr_ax.get_lines()[6]
-    assert f"({np.mean(y_true) * 100:.1f}%)" in baseline_line.get_label()
+    expected_prev = f"({np.mean(y_true) * 100:.1f}%)"
+    baseline_lines = [
+        line for line in pr_ax.get_lines() if expected_prev in (line.get_label() or "")
+    ]
+    assert len(baseline_lines) == 1
 
 
 def test_smote_nc_and_ctgan_baseline_balancers(synthetic_pisa_data, metadata_explorer):
@@ -665,7 +613,6 @@ def test_smote_nc_and_ctgan_baseline_balancers(synthetic_pisa_data, metadata_exp
 
     df = synthetic_pisa_data.copy()
     # Ensure clear minority imbalance (Class 0 > Class 1)
-    rng = np.random.RandomState(42)
     df["target"] = np.array([0] * 105 + [1] * 45)
     df = df.sample(frac=1.0, random_state=42).reset_index(drop=True)
     reg = categorize_pisa_features(df.drop(columns=["target"]), metadata_explorer)

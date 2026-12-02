@@ -12,6 +12,9 @@ services:
       - ./src:/workspace/src
       - ./run.py:/workspace/run.py
       - ./tests:/workspace/tests
+    env_file:
+      - path: .env
+        required: false
     environment:
       - PYTHONUNBUFFERED=1
       - CUDA_VISIBLE_DEVICES=0

@@ -1,18 +1,17 @@
 """
-Publication-ready plotting routines for ROC curves, PR curves, Confusion Matrices,
-and Real vs TabRep synthetic distributions.
+Publication-ready plotting routines for ROC curves, Precision-Recall curves,
+Confusion Matrices, and Feature Importances.
 """
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
 from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_precision_score, confusion_matrix
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 # Style settings
@@ -38,6 +37,9 @@ def plot_roc_curves(
     Plot ROC Curves for multiple models.
     models_dict: {model_name: (y_true, y_prob)}
     """
+    if not models_dict:
+        raise ValueError("models_dict must be non-empty for plot_roc_curves.")
+
     plt.figure(figsize=(8, 6), dpi=300)
 
     colors = MODEL_CURVE_COLORS
@@ -69,12 +71,21 @@ def plot_precision_recall_curves(
     output_path: str = "outputs/figures/precision_recall_curves.png",
 ) -> Path:
     """Plot Precision-Recall curves with dynamically calculated class-1 prevalence baseline."""
+    if not models_dict:
+        raise ValueError("models_dict must be non-empty for plot_precision_recall_curves.")
+
     plt.figure(figsize=(8, 6), dpi=300)
 
     colors = MODEL_CURVE_COLORS
-    first_y_true = next(iter(models_dict.values()))[0] if models_dict else np.array([0, 1])
+    first_y_true = next(iter(models_dict.values()))[0]
     baseline = float(np.mean(first_y_true))
     for idx, (name, (y_true, y_prob)) in enumerate(models_dict.items()):
+        prev = float(np.mean(y_true))
+        if abs(prev - baseline) > 1e-6:
+            logger.warning(
+                f"Inconsistent Class 1 prevalence in PR plot: '{name}' has {prev:.4f} vs. "
+                f"baseline {baseline:.4f}; no-skill line reflects the first model's prevalence."
+            )
         precision, recall, _ = precision_recall_curve(y_true, y_prob)
         ap = average_precision_score(y_true, y_prob)
         color = colors[idx % len(colors)]
@@ -102,12 +113,15 @@ def plot_confusion_matrices(
     output_path: str = "outputs/figures/confusion_matrices.png",
 ) -> Path:
     """Plot side-by-side normalized confusion matrices."""
+    if not models_dict:
+        raise ValueError("models_dict must be non-empty for plot_confusion_matrices.")
+
     n_models = len(models_dict)
     fig, axes = plt.subplots(1, n_models, figsize=(5 * n_models, 4.5), dpi=300, squeeze=False)
 
     for idx, (name, (y_true, y_pred)) in enumerate(models_dict.items()):
         ax = axes[0, idx]
-        cm = confusion_matrix(y_true, y_pred, normalize="true")
+        cm = confusion_matrix(y_true, y_pred, labels=[0, 1], normalize="true")
         sns.heatmap(
             cm,
             annot=True,
@@ -136,14 +150,19 @@ def plot_feature_importances(
     importances: pd.Series,
     top_n: int = 20,
     output_path: str = "outputs/figures/feature_importance.png",
+    title: Optional[str] = None,
 ) -> Path:
     """Plot top N feature importances."""
+    if importances is None or len(importances) == 0:
+        raise ValueError("importances must be a non-empty Series for plot_feature_importances.")
+
     plt.figure(figsize=(10, 7), dpi=300)
-    top_feats = importances.head(top_n).sort_values(ascending=True)
-    
+    top_feats = importances.nlargest(top_n).sort_values(ascending=True)
+
     colors = sns.color_palette("viridis", len(top_feats))
     top_feats.plot(kind="barh", color=colors)
-    plt.title(f"Top {top_n} Predictive Features for Academic Performance (Argentina PISA 2022)", fontsize=13, fontweight="bold", pad=12)
+    plot_title = title if title is not None else f"Top {len(top_feats)} Predictive Features for Academic Performance"
+    plt.title(plot_title, fontsize=13, fontweight="bold", pad=12)
     plt.xlabel("Importance Score", fontweight="bold")
     plt.ylabel("Feature", fontweight="bold")
     plt.tight_layout()

@@ -1,36 +1,15 @@
 """
-TabRep Continuous Generative Architecture for Tabular Data.
-Faithfully implements the official TabRep-Flow methodology (Si et al., arXiv:2504.04798,
-official repository: https://github.com/jacobyhsi/TabRep):
+TabRep-Flow continuous generative architecture for mixed-type tabular data
+(Si et al., arXiv:2504.04798; official reference: https://github.com/jacobyhsi/TabRep).
 
-Original TabRep Components (Preserved Verbatim):
-1. Unified Continuous Representation:
-   - Numerical features: sklearn QuantileTransformer(output_distribution='normal',
-     n_quantiles=max(min(N // 30, 1000), 10), subsample=1_000_000_000, random_state=seed)
-     and exact .inverse_transform().
-   - Categorical features: CatConverter 2D unit-circle Phase-Shift Keying (PSK)
-     via convert_psk (sin/cos roots of unity) and psk2cat (atan2 angular decoding).
-2. Generative Flow Matching Backbone & Training:
-   - Linear Conditional Flow Matching (CFM) path: x_t = t * x_1 + (1 - t) * x_0,
-     target velocity u_t = x_1 - x_0, unweighted MSE objective ||v_theta(x_t, t) - u_t||_2^2.
-   - Official TabSYN / TabDDPM feed-forward velocity MLP (TabRepFlowMLP):
-     Linear(d_in, dim_t) + SinusoidalTimeEmbedding MLP (dim_t=1024), followed by
-     4-layer feed-forward MLP [1024, 2048, 2048, 1024] with ReLU activations,
-     dropout=0.0, and no LayerNorm.
-   - Adam optimizer (weight_decay=5e-4) with ReduceLROnPlateau scheduler and
-     best-loss checkpoint restoration.
-   - Deterministic 50-step ODE numerical integration over t in [0, 1] (Euler / Heun).
-
-Dataset / Task-Specific Adaptations for OECD PISA 2022 (Explicitly Isolated):
-- snap_discrete_levels (bool, default=True): Post-QuantileTransformer inverse-transform
-  nearest-domain snapping for PISA ordinal Likert scales and binary indicators so
-  synthesized item responses match valid OECD questionnaire scale codes. Can be disabled
-  (snap_discrete_levels=False) for pure continuous-output ablations.
-- Explicit "MISSING" string token fallback for unseen nominal categories during transform().
-- Minority-class (Class 1) synthesis scope orchestrated upstream by DatasetBalancer.
+Core components:
+- TabRepContinuousEncoder: QuantileTransformer -> N(0, 1) for numerical columns,
+  CatConverter 2D unit-circle Phase-Shift Keying (PSK) for nominal columns, and
+  optional nearest-level domain snapping (`snap_discrete_levels`) for ordinal/binary items.
+- TabRepDiffusionModel: Linear Conditional Flow Matching (CFM) velocity MLP trained with
+  Adam + ReduceLROnPlateau and sampled via Heun/Euler ODE integration over t in [0, 1].
 """
 
-import copy
 import math
 import logging
 import random
@@ -44,8 +23,20 @@ from torch.utils.data import TensorDataset, DataLoader
 from sklearn.preprocessing import QuantileTransformer
 from tqdm import tqdm
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def _assert_finite_numerical(df: pd.DataFrame, num_cols: List[str], context: str) -> np.ndarray:
+    """Validate that all numerical columns are finite (no NaN/Inf) and return float64 array."""
+    arr = df[num_cols].to_numpy(dtype=np.float64)
+    finite_mask = np.isfinite(arr)
+    if not finite_mask.all():
+        bad_cols = [col for idx, col in enumerate(num_cols) if not finite_mask[:, idx].all()]
+        raise ValueError(
+            f"Non-finite (NaN/Inf) values detected in TabRep numerical columns during {context}: "
+            f"{bad_cols[:10]}. Run NativeImputer before TabRep."
+        )
+    return arr
 
 
 def set_seed(seed: int = 42):
@@ -162,6 +153,7 @@ class TabRepContinuousEncoder:
         # Official TabRep numerical representation: QuantileTransformer -> N(0, 1)
         self.discrete_levels = {}
         if self.num_cols:
+            num_vals = _assert_finite_numerical(df, self.num_cols, context="fit")
             N = len(df)
             n_quantiles = max(min(N // 30, 1000), 10)
             self.quantile_transformer = QuantileTransformer(
@@ -170,7 +162,7 @@ class TabRepContinuousEncoder:
                 subsample=1_000_000_000,
                 random_state=self.random_state,
             )
-            self.quantile_transformer.fit(df[self.num_cols].values)
+            self.quantile_transformer.fit(num_vals)
 
             # Dataset-specific PISA adaptation: record valid domain levels for ordinal/binary scales
             if self.snap_discrete_levels:
@@ -182,11 +174,11 @@ class TabRepContinuousEncoder:
                     f"features for post-inversion domain snapping."
                 )
 
-        # Official CatConverter vocabulary indexing
+        # Official CatConverter vocabulary indexing (include 'MISSING' explicitly when nulls exist)
         self.category_sizes = []
         self.cat_mappings = {}
         for col in self.cat_cols:
-            cats = sorted(df[col].dropna().astype(str).unique().tolist())
+            cats = sorted(df[col].fillna("MISSING").astype(str).unique().tolist())
             if not cats:
                 cats = ["MISSING"]
             self.cat_mappings[col] = cats
@@ -205,7 +197,8 @@ class TabRepContinuousEncoder:
             raise ValueError("TabRepContinuousEncoder must be fitted before calling transform.")
 
         if self.num_cols:
-            num_norm = self.quantile_transformer.transform(df[self.num_cols].values).astype(np.float32)
+            num_vals = _assert_finite_numerical(df, self.num_cols, context="transform")
+            num_norm = self.quantile_transformer.transform(num_vals).astype(np.float32)
         else:
             num_norm = np.empty((len(df), 0), dtype=np.float32)
 
@@ -355,7 +348,7 @@ class TabRepDiffusionModel:
         self.snap_discrete_levels = snap_discrete_levels
         self.random_state = random_state
 
-        if device is None:
+        if device is None or str(device).lower() == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         else:
             self.device = torch.device(device)
@@ -475,6 +468,10 @@ class TabRepDiffusionModel:
 
                 vt = self.network(xt, t)
                 loss = F.mse_loss(vt, ut)
+                if not torch.isfinite(loss):
+                    raise RuntimeError(
+                        f"Non-finite CFM training loss ({loss.item()}) detected at epoch {epoch}; aborting training."
+                    )
 
                 optimizer.zero_grad()
                 loss.backward()
@@ -522,14 +519,20 @@ class TabRepDiffusionModel:
         if self.network is None:
             raise ValueError("TabRep model must be fitted before sampling.")
 
-        if seed is not None:
-            set_seed(seed)
-
         self.network.eval()
         N_steps = steps if steps is not None else self.num_timesteps
         solver_key = solver.lower()
         if solver_key not in ("heun", "euler"):
             raise ValueError(f"Unsupported ODE solver '{solver}'. Expected 'heun' or 'euler'.")
+
+        gen: Optional[torch.Generator] = None
+        gen_on_device = True
+        if seed is not None:
+            if self.device.type in ("cpu", "cuda"):
+                gen = torch.Generator(device=self.device).manual_seed(int(seed))
+            else:
+                gen = torch.Generator(device="cpu").manual_seed(int(seed))
+                gen_on_device = False
 
         logger.info(
             f"Generating {num_samples} synthetic samples using TabRep-Flow ODE "
@@ -543,7 +546,10 @@ class TabRepDiffusionModel:
         with tqdm(total=num_samples, desc="TabRep ODE Sampling", disable=num_samples < 500) as pbar:
             while remaining > 0:
                 cur_bs = min(remaining, batch_size)
-                z = torch.randn((cur_bs, self.continuous_dim), device=self.device)
+                if gen is not None and not gen_on_device:
+                    z = torch.randn((cur_bs, self.continuous_dim), generator=gen).to(self.device)
+                else:
+                    z = torch.randn((cur_bs, self.continuous_dim), device=self.device, generator=gen)
                 dt = 1.0 / N_steps
 
                 for step_idx in range(N_steps):

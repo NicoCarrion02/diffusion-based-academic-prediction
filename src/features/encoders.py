@@ -1,27 +1,26 @@
 """
 Modular categorical encoders for downstream tabular classifiers.
-Supports TargetEncoder, CatBoostEncoder, OneHotEncoder, OrdinalEncoder, and FrequencyEncoder.
+Supports sklearn cross-fitted TargetEncoder, CatBoostEncoder, OneHotEncoder,
+OrdinalEncoder, and FrequencyEncoder.
 """
 
-import logging
-import pandas as pd
 from typing import Dict, List, Optional
+import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder
-
-logger = logging.getLogger(__name__)
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, TargetEncoder
 
 
 class FrequencyEncoder(BaseEstimator, TransformerMixin):
     """Encodes nominal categories by their empirical training frequencies."""
+
     def __init__(self, cols: Optional[List[str]] = None):
         self.cols = cols
-        self.maps_: Dict[str, Dict] = {}
 
     def fit(self, X: pd.DataFrame, y=None):
         if not self.cols:
             raise ValueError("FrequencyEncoder requires an explicit list of columns in 'cols'.")
         self.cols_ = list(self.cols)
+        self.maps_: Dict[str, Dict] = {}
         for col in self.cols_:
             freq = X[col].value_counts(normalize=True).to_dict()
             self.maps_[col] = freq
@@ -39,32 +38,25 @@ class FrequencyEncoder(BaseEstimator, TransformerMixin):
 def build_categorical_encoder(strategy: str = "target_encoder", cols: Optional[List[str]] = None, **kwargs):
     """
     Factory function for downstream categorical encoders.
-    Supported strategies: 'target_encoder', 'catboost', 'one_hot', 'ordinal', 'frequency'.
+    Supported strategies: 'target_encoder' (sklearn cross-fitted OOF TargetEncoder),
+    'catboost', 'one_hot', 'ordinal', 'frequency'.
     """
     strategy = strategy.lower()
     if strategy in ("target_encoder", "target"):
-        try:
-            import category_encoders as ce
-            smoothing = kwargs.get("smoothing", 10.0)
-            return ce.TargetEncoder(
-                cols=cols,
-                smoothing=smoothing,
-                handle_unknown="value",
-                handle_missing="value",
-            )
-        except ImportError:
-            try:
-                from sklearn.preprocessing import TargetEncoder as SklearnTargetEncoder
-                return SklearnTargetEncoder(smooth=kwargs.get("smoothing", "auto"), cv=5)
-            except ImportError:
-                raise ImportError(
-                    "TargetEncoder is not available. Please install 'category_encoders' "
-                    "or ensure scikit-learn >= 1.3 is installed."
-                )
+        smooth = kwargs.get("smoothing", 10.0)
+        cv = int(kwargs.get("cv", 5))
+        random_state = kwargs.get("random_state", 42)
+        return TargetEncoder(
+            cv=cv,
+            smooth=smooth,
+            target_type="binary",
+            random_state=random_state,
+        )
 
     elif strategy == "catboost":
         try:
             import category_encoders as ce
+
             return ce.CatBoostEncoder(cols=cols)
         except ImportError:
             raise ImportError("CatBoostEncoder requires 'category_encoders'. Run: pip install category_encoders")

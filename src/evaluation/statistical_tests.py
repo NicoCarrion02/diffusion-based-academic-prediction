@@ -12,16 +12,18 @@ Methodological Design:
        SE_NB = sqrt((1 / J + n_val / n_train) * s_d^2),   df = J - 1.
 
 2. Independent Held-Out Test Inference (Dietterich, 1998):
-   On the vaulted test cohort (N_test = 2,423 non-overlapping students), student-level
+   On the vaulted test cohort (N non-overlapping observations), instance-level
    predictions are conditionally independent given the fitted models.
    We report Exact McNemar's binomial test on discordant binary correctness vectors
-   (evaluating Overall Accuracy on the full test set and Minority Recall on the Class 1 subset)
-   alongside paired stratified bootstrap 95% confidence intervals (B = 2,000 resamples).
+   (evaluating Overall Accuracy on the full test set and Minority Recall on the Class 1 subset),
+   paired two-sided Wilcoxon signed-rank tests strictly on dedicated per-sample Brier Score rows,
+   paired stratified bootstrap 95% confidence intervals with Phipson-Smyth (count + 1) / (B + 1)
+   p-values, and Holm-Bonferroni family-wise adjusted p-values alongside raw p-values.
 """
 
 import logging
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Dict, List, Tuple, Optional, Any, Sequence
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -34,8 +36,31 @@ from sklearn.metrics import (
     balanced_accuracy_score,
 )
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
+
+
+def holm_bonferroni_adjust(p_values: Sequence[float]) -> np.ndarray:
+    """
+    Apply step-down Holm-Bonferroni family-wise error rate adjustment to a sequence of p-values.
+    Preserves NaN entries untouched while adjusting only finite entries and enforcing monotonicity.
+    """
+    p_arr = np.asarray(p_values, dtype=np.float64)
+    adjusted = np.full_like(p_arr, np.nan, dtype=np.float64)
+    finite_idx = np.where(np.isfinite(p_arr))[0]
+    m = len(finite_idx)
+    if m == 0:
+        return adjusted
+
+    finite_p = np.clip(p_arr[finite_idx], 0.0, 1.0)
+    order = np.argsort(finite_p, kind="mergesort")
+    sorted_p = finite_p[order]
+    multipliers = np.arange(m, 0, -1, dtype=np.float64)
+    step_down = np.minimum(1.0, np.maximum.accumulate(sorted_p * multipliers))
+
+    inv_out = np.empty(m, dtype=np.float64)
+    inv_out[order] = step_down
+    adjusted[finite_idx] = inv_out
+    return adjusted
 
 
 def nadeau_bengio_ttest(
@@ -179,6 +204,11 @@ def compute_paired_cv_inference_table(
         )
 
     res_df = pd.DataFrame(summary_rows)
+    if not res_df.empty and "p_value_nadeau_bengio" in res_df.columns:
+        holm_p = holm_bonferroni_adjust(res_df["p_value_nadeau_bengio"].to_numpy(dtype=np.float64))
+        insert_at = res_df.columns.get_loc("significant_nadeau_bengio_05") + 1
+        res_df.insert(insert_at, "p_value_nadeau_bengio_holm", holm_p)
+        res_df.insert(insert_at + 1, "significant_nadeau_bengio_holm_05", np.where(np.isfinite(holm_p), holm_p < 0.05, False))
     if output_path is not None:
         out_file = Path(output_path)
         out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -229,12 +259,16 @@ def compute_holdout_statistical_tests(
     """
     Independent-sample statistical inference on the held-out test set:
     1. Paired Stratified Bootstrap 95% CIs (preserving exact Class 0 / Class 1 sample sizes)
-       across F1 (Class 1), Recall (Class 1), Balanced Accuracy, Overall Accuracy, PR-AUC, and ROC-AUC.
+       with Phipson-Smyth (count + 1) / (B + 1) two-sided p-values across F1 (Class 1),
+       Recall (Class 1), Balanced Accuracy, Overall Accuracy, PR-AUC, ROC-AUC,
+       Brier Score (full test set), and Brier Score (Class 1 subset).
     2. Exact McNemar binomial test paired strictly with the binary correctness metric it evaluates:
-       - Class 1 subset (N_1 = 802) on 'Recall (High Performing)' (minority sensitivity).
-       - Full test set (N = 2,423) on 'Overall Accuracy' (overall classification correctness).
-    3. Paired two-sided Wilcoxon signed-rank test on independent student-level squared error
-       (y_i - p_hat_i)^2 across both the full test set (N = 2,423) and minority Class 1 subset (N_1 = 802).
+       - Class 1 subset (N_1) on 'Recall (High Performing)' (minority sensitivity).
+       - Full test set (N) on 'Overall Accuracy' (overall classification correctness).
+    3. Paired two-sided Wilcoxon signed-rank test on independent per-sample squared error
+       (y_i - p_hat_i)^2 paired strictly with the dedicated 'Brier Score' (N) and
+       'Brier Score (Class 1)' (N_1) calibration rows (NaN on non-Brier rows).
+    4. Holm-Bonferroni adjusted p-values reported alongside raw p-values.
     """
     y_arr = np.asarray(y_true, dtype=int)
     pu_arr = np.asarray(probs_unbal, dtype=np.float64)
@@ -254,6 +288,8 @@ def compute_holdout_statistical_tests(
         "Overall Accuracy": lambda y, pr, pd_: accuracy_score(y, pd_),
         "PR-AUC": lambda y, pr, pd_: average_precision_score(y, pr),
         "ROC-AUC": lambda y, pr, pd_: roc_auc_score(y, pr),
+        "Brier Score": lambda y, pr, pd_: float(np.mean((y - pr) ** 2)),
+        "Brier Score (Class 1)": lambda y, pr, pd_: float(np.mean((y[y == 1] - pr[y == 1]) ** 2)) if np.any(y == 1) else float("nan"),
     }
 
     point_u = {m: float(fn(y_arr, pu_arr, hu_arr)) for m, fn in metric_fns.items()}
@@ -279,7 +315,7 @@ def compute_holdout_statistical_tests(
     corr_b_c1 = (hb_arr[idx_1] == 1)
     mc_b_c1, mc_c_c1, mc_p_c1 = _exact_mcnemar_pvalue(corr_b_c1, corr_u_c1)
 
-    # Paired Wilcoxon signed-rank tests on student-level Brier squared errors (y_i - p_i)^2
+    # Paired Wilcoxon signed-rank tests on per-sample Brier squared errors (y_i - p_i)^2
     brier_u_all = (y_arr - pu_arr) ** 2
     brier_b_all = (y_arr - pb_arr) ** 2
     w_stat_all, w_p_all = _wilcoxon_paired_loss_test(brier_b_all, brier_u_all)
@@ -289,30 +325,41 @@ def compute_holdout_statistical_tests(
     for m in metric_fns:
         d_arr = boot_diffs[m]
         ci_low, ci_high = np.percentile(d_arr, [2.5, 97.5])
-        p_pos = np.mean(d_arr <= 0.0)
-        p_neg = np.mean(d_arr >= 0.0)
-        p_boot = float(min(1.0, 2.0 * min(p_pos, p_neg)))
+        c_pos = int(np.sum(d_arr <= 0.0))
+        c_neg = int(np.sum(d_arr >= 0.0))
+        # Phipson-Smyth (2010) permutation/bootstrap p-value floor (count + 1) / (B + 1)
+        p_boot = float(min(1.0, 2.0 * (min(c_pos, c_neg) + 1.0) / (n_bootstrap + 1.0)))
 
         if m == "Recall (High Performing)":
             mc_b, mc_c, mc_p = mc_b_c1, mc_c_c1, mc_p_c1
             mc_scope = f"Class 1 subset (N={n1}) — Minority Recall"
-            w_stat, w_p = w_stat_c1, w_p_c1
-            w_scope = f"Class 1 subset (N={n1}) — Paired Brier/Prob Shift"
+            w_stat, w_p = np.nan, np.nan
+            w_scope = "N/A (Brier calibration tested on dedicated Brier Score rows)"
         elif m == "Overall Accuracy":
             mc_b, mc_c, mc_p = mc_b_all, mc_c_all, mc_p_all
             mc_scope = f"Full test set (N={n0 + n1}) — Overall Accuracy"
-            w_stat, w_p = w_stat_all, w_p_all
-            w_scope = f"Full test set (N={n0 + n1}) — Paired Student Brier Error"
+            w_stat, w_p = np.nan, np.nan
+            w_scope = "N/A (Brier calibration tested on dedicated Brier Score rows)"
         elif m in ("F1 (High Performing)", "Balanced Accuracy"):
             mc_b, mc_c, mc_p = np.nan, np.nan, np.nan
             mc_scope = "Composite metric (Bootstrap CI)"
-            w_stat, w_p = w_stat_all, w_p_all
-            w_scope = f"Full test set (N={n0 + n1}) — Paired Student Brier Error"
-        else:
+            w_stat, w_p = np.nan, np.nan
+            w_scope = "N/A (Brier calibration tested on dedicated Brier Score rows)"
+        elif m in ("PR-AUC", "ROC-AUC"):
             mc_b, mc_c, mc_p = np.nan, np.nan, np.nan
             mc_scope = "Threshold-free curve metric (Bootstrap CI)"
+            w_stat, w_p = np.nan, np.nan
+            w_scope = "N/A (Brier calibration tested on dedicated Brier Score rows)"
+        elif m == "Brier Score":
+            mc_b, mc_c, mc_p = np.nan, np.nan, np.nan
+            mc_scope = "Continuous probability calibration (Bootstrap CI + Wilcoxon)"
             w_stat, w_p = w_stat_all, w_p_all
-            w_scope = f"Full test set (N={n0 + n1}) — Paired Student Brier Error"
+            w_scope = f"Full test set (N={n0 + n1}) — Paired Sample Brier Error"
+        else:  # "Brier Score (Class 1)"
+            mc_b, mc_c, mc_p = np.nan, np.nan, np.nan
+            mc_scope = "Continuous probability calibration (Bootstrap CI + Wilcoxon)"
+            w_stat, w_p = w_stat_c1, w_p_c1
+            w_scope = f"Class 1 subset (N={n1}) — Paired Sample Brier Error"
 
         rows.append({
             "model": model_name,
@@ -336,93 +383,12 @@ def compute_holdout_statistical_tests(
         })
 
     out_df = pd.DataFrame(rows)
+    out_df["bootstrap_p_holm"] = holm_bonferroni_adjust(out_df["bootstrap_p_two_sided"].to_numpy(dtype=np.float64))
+    out_df["mcnemar_pvalue_holm"] = holm_bonferroni_adjust(out_df["mcnemar_exact_pvalue"].to_numpy(dtype=np.float64))
+    out_df["wilcoxon_pvalue_holm"] = holm_bonferroni_adjust(out_df["wilcoxon_pvalue"].to_numpy(dtype=np.float64))
     if output_path is not None:
         p = Path(output_path)
         p.parent.mkdir(parents=True, exist_ok=True)
         out_df.to_csv(p, index=False)
         logger.info(f"Saved held-out statistical test results to: {p}")
     return out_df
-
-
-def balance_fold_data(
-    X_tr: pd.DataFrame,
-    y_tr: pd.Series,
-    strategy: str = "tabrep",
-    random_state: int = 42,
-    categorization: Optional[Any] = None,
-    cat_cols: Optional[List[str]] = None,
-    num_cols: Optional[List[str]] = None,
-    discrete_cols: Optional[List[str]] = None,
-    diffusion_config: Optional[Dict[str, Any]] = None,
-    device: Optional[str] = None,
-) -> Tuple[pd.DataFrame, pd.Series]:
-    """
-    Balances a single training fold to a 1:1 ratio strictly using X_tr[y_tr == 1].
-    Supports 'tabrep' (Official TabRep-Flow) and 'random_oversample'.
-    """
-    n_0 = int((y_tr == 0).sum())
-    n_1 = int((y_tr == 1).sum())
-    deficit = n_0 - n_1
-    if deficit <= 0:
-        return X_tr.copy(), y_tr.copy()
-
-    strat = strategy.lower()
-    if strat == "tabrep":
-        from src.models.diffusion.balancer import DatasetBalancer
-
-        cfg = diffusion_config or {}
-        net_cfg = cfg.get("network", {}) if "network" in cfg else cfg
-        tr_cfg = cfg.get("training", {}) if "training" in cfg else cfg
-
-        balancer = DatasetBalancer(
-            strategy="tabrep",
-            epochs=tr_cfg.get("cv_epochs", tr_cfg.get("epochs", 500)),
-            batch_size=tr_cfg.get("batch_size", 512),
-            lr=tr_cfg.get("learning_rate", 0.001),
-            weight_decay=tr_cfg.get("weight_decay", 5e-4),
-            timesteps=tr_cfg.get("timesteps", 50),
-            hidden_dims=net_cfg.get("hidden_dims", [1024, 2048, 2048, 1024]),
-            dim_t=net_cfg.get("dim_t", 1024),
-            dropout=net_cfg.get("dropout", 0.0),
-            activation=net_cfg.get("activation", "relu"),
-            architecture=net_cfg.get("architecture", "tabrep_mlp"),
-            snap_discrete_levels=cfg.get("snap_discrete_levels", True),
-            lr_scheduler_factor=tr_cfg.get("lr_scheduler_factor", 0.9),
-            lr_scheduler_patience=tr_cfg.get("lr_scheduler_patience", 30),
-            solver=tr_cfg.get("solver", "heun"),
-            device=device,
-            random_state=random_state,
-        )
-        fold_train = X_tr.copy()
-        fold_train["target"] = y_tr.values
-
-        if categorization is None and cat_cols is None and num_cols is None:
-            num_cols = [c for c in X_tr.columns if np.issubdtype(X_tr[c].dtype, np.number)]
-            cat_cols = [c for c in X_tr.columns if c not in num_cols]
-
-        balanced_fold = balancer.balance_training_data(
-            train_df=fold_train,
-            target_col="target",
-            output_path=None,
-            cat_cols=cat_cols,
-            num_cols=num_cols,
-            discrete_cols=discrete_cols,
-            categorization=categorization,
-            save_diagnostics=False,
-        )
-        drop_cols = [c for c in ["target", "is_synthetic"] if c in balanced_fold.columns]
-        X_bal = balanced_fold.drop(columns=drop_cols)
-        y_bal = balanced_fold["target"].astype(int)
-        return X_bal, y_bal
-
-    elif strat == "random_oversample":
-        minority_idx = y_tr[y_tr == 1].index
-        sampled_idx = np.random.RandomState(random_state).choice(minority_idx, size=deficit, replace=True)
-        X_syn = X_tr.loc[sampled_idx]
-        y_syn = y_tr.loc[sampled_idx]
-        X_bal = pd.concat([X_tr, X_syn], axis=0).reset_index(drop=True)
-        y_bal = pd.concat([y_tr, y_syn], axis=0).reset_index(drop=True)
-        return X_bal, y_bal
-
-    else:
-        raise ValueError(f"Unsupported fold balancing strategy: {strategy}")

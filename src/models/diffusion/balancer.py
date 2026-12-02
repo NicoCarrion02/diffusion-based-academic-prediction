@@ -1,24 +1,27 @@
 """
-Dataset balancing orchestrator using Official TabRep-Flow generation.
-Includes benchmark oversamplers (RandomOverSampler) and automated statistical quality verification.
+Dataset balancing orchestrator supporting TabRep-Flow minority-class synthesis,
+SMOTE/SMOTE-NC, CTGAN, and random oversampling, with automated statistical
+quality verification and fingerprinted Parquet caching.
 
-Task-Specific Formulation Note:
-While general tabular benchmarks synthesize the joint table (X, y), this thesis investigates
-minority-class augmentation under severe educational proficiency imbalance (~2:1 in Argentina
-PISA 2022). DatasetBalancer therefore fits TabRep-Flow exclusively on the real training minority
-cohort (Class 1: PV1MATH >= 420.07) to synthesize the exact deficit (N_0 - N_1) required for
-1:1 class parity without altering real student observations.
+Formulation Note:
+Under class imbalance, DatasetBalancer fits generative synthesizers (TabRep-Flow,
+CTGAN) exclusively on the real training minority cohort (Class 1) to synthesize
+the exact deficit (N_0 - N_1) required for 1:1 class parity without altering real
+observations.
 """
 
+import json
 import logging
+import os
 from pathlib import Path
-from typing import Optional, Any, List
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
 import pandas as pd
 
 from .tabrep_adapter import TabRepDiffusionModel
 from .diagnostics import compute_distribution_metrics, plot_distribution_audit, assert_synthetic_validity
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 
@@ -72,6 +75,105 @@ class DatasetBalancer:
         self.enable_gpu = bool(enable_gpu)
         self.diffusion_model_: Optional[TabRepDiffusionModel] = None
 
+    @staticmethod
+    def _cache_sidecar_path(out_file: Path) -> Path:
+        return Path(f"{out_file}.meta.json")
+
+    def _build_cache_fingerprint(self, train_df: pd.DataFrame, target_col: str) -> Dict[str, Any]:
+        counts = train_df[target_col].value_counts().to_dict()
+        fp: Dict[str, Any] = {
+            "strategy": self.strategy,
+            "target_col": target_col,
+            "n_rows": int(len(train_df)),
+            "class_counts": {str(k): int(v) for k, v in sorted(counts.items(), key=lambda kv: str(kv[0]))},
+            "columns": list(train_df.columns),
+            "random_state": int(self.random_state),
+        }
+        if self.strategy == "tabrep":
+            fp["params"] = {
+                "epochs": int(self.epochs),
+                "batch_size": int(self.batch_size),
+                "lr": float(self.lr),
+                "weight_decay": float(self.weight_decay),
+                "timesteps": int(self.timesteps),
+                "hidden_dims": [int(h) for h in self.hidden_dims],
+                "dim_t": int(self.dim_t),
+                "dropout": float(self.dropout),
+                "activation": str(self.activation),
+                "architecture": str(self.architecture),
+                "snap_discrete_levels": bool(self.snap_discrete_levels),
+                "lr_scheduler_factor": float(self.lr_scheduler_factor),
+                "lr_scheduler_patience": int(self.lr_scheduler_patience),
+                "solver": str(self.solver),
+            }
+        elif self.strategy in ("smote", "smote_nc"):
+            fp["params"] = {"k_neighbors": int(self.k_neighbors)}
+        elif self.strategy == "ctgan":
+            fp["params"] = {
+                "epochs": int(self.epochs),
+                "batch_size": int(self.batch_size),
+                "generator_lr": float(self.generator_lr),
+                "discriminator_lr": float(self.discriminator_lr),
+                "pac": int(self.pac),
+            }
+        return fp
+
+    @staticmethod
+    def _resolve_nominal_cols(
+        features_df: pd.DataFrame,
+        categorization: Optional[Any],
+        cat_cols: Optional[list],
+    ) -> List[str]:
+        if categorization is not None:
+            return [c for c in categorization.nominal_cols if c in features_df.columns]
+        if cat_cols is not None:
+            return [c for c in cat_cols if c in features_df.columns]
+        return [
+            c for c in features_df.columns
+            if not np.issubdtype(features_df[c].dtype, np.number)
+        ]
+
+    def _append_and_shuffle(
+        self,
+        train_df: pd.DataFrame,
+        synthetic_samples: pd.DataFrame,
+        target_col: str,
+    ) -> pd.DataFrame:
+        syn = synthetic_samples.copy()
+        syn[target_col] = 1
+        syn["is_synthetic"] = 1
+
+        real = train_df.copy()
+        real["is_synthetic"] = 0
+
+        balanced_df = pd.concat([real, syn], axis=0, ignore_index=True)
+        return balanced_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
+
+    @staticmethod
+    def _validate_balanced_output(
+        balanced_df: pd.DataFrame,
+        train_df: pd.DataFrame,
+        target_col: str,
+    ) -> None:
+        expected_cols = set(train_df.columns) | {"is_synthetic"}
+        actual_cols = set(balanced_df.columns)
+        if actual_cols != expected_cols:
+            missing = sorted(expected_cols - actual_cols)
+            extra = sorted(actual_cols - expected_cols)
+            raise ValueError(
+                f"Balanced dataset schema mismatch: missing={missing}, extra={extra}"
+            )
+        if balanced_df.isna().sum().sum() > 0:
+            bad_cols = balanced_df.columns[balanced_df.isna().any()].tolist()
+            raise ValueError(f"Balanced dataset contains NaN values in columns: {bad_cols[:10]}")
+        num_block = balanced_df.select_dtypes(include=[np.number])
+        if not num_block.empty and np.isinf(num_block.to_numpy(dtype=np.float64)).any():
+            raise ValueError("Balanced dataset contains infinite numerical values.")
+        if not set(balanced_df["is_synthetic"].unique()).issubset({0, 1}):
+            raise ValueError("Balanced dataset 'is_synthetic' column must contain only {0, 1}.")
+        if target_col not in balanced_df.columns or balanced_df[target_col].isna().any():
+            raise ValueError(f"Balanced dataset target column '{target_col}' is invalid.")
+
     def balance_training_data(
         self,
         train_df: pd.DataFrame,
@@ -88,25 +190,45 @@ class DatasetBalancer:
     ) -> pd.DataFrame:
         """
         Balances the training dataset to a 1:1 ratio.
-        Generates synthetic minority instances (Class 1) using Official TabRep-Flow generation.
+        Generates synthetic minority instances (Class 1) using the configured strategy.
         """
+        expected_fp = self._build_cache_fingerprint(train_df, target_col)
+
         if output_path is not None:
             out_file = Path(output_path)
+            sidecar_path = self._cache_sidecar_path(out_file)
             if out_file.exists() and not force:
-                cached_df = pd.read_parquet(out_file)
-                expected_cols = set(train_df.columns)
-                cached_cols = set(c for c in cached_df.columns if c != "is_synthetic")
-                if expected_cols == cached_cols:
-                    logger.info(f"Loading cached balanced dataset from: {out_file} (matches all {len(expected_cols)} features).")
-                    return cached_df
-                logger.info("Cached balanced dataset columns do not match current training features. Re-generating with TabRep...")
+                fp_matches = False
+                if sidecar_path.exists():
+                    try:
+                        cached_fp = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                        fp_matches = cached_fp == expected_fp
+                    except Exception:
+                        fp_matches = False
+                if fp_matches:
+                    cached_df = pd.read_parquet(out_file)
+                    expected_cols = set(train_df.columns)
+                    cached_cols = set(c for c in cached_df.columns if c != "is_synthetic")
+                    if expected_cols == cached_cols:
+                        logger.info(
+                            f"Loading cached balanced dataset from: {out_file} "
+                            f"(verified fingerprint & all {len(expected_cols)} columns)."
+                        )
+                        return cached_df
+                logger.info(
+                    f"Cached balanced dataset at {out_file} is missing/mismatched vs. current "
+                    f"fingerprint ({self.strategy}). Re-generating..."
+                )
 
         counts = train_df[target_col].value_counts().to_dict()
-        n_0 = counts.get(0, 0)
-        n_1 = counts.get(1, 0)
+        n_0 = int(counts.get(0, 0))
+        n_1 = int(counts.get(1, 0))
         deficit = n_0 - n_1
 
         logger.info(f"Class distribution before balancing - Class 0: {n_0}, Class 1: {n_1} (Deficit: {deficit})")
+
+        if n_1 == 0:
+            raise ValueError("Cannot balance dataset: minority class (1) has 0 samples.")
 
         if deficit <= 0:
             logger.info("Dataset is already balanced or minority is class 0. Returning original data.")
@@ -115,6 +237,7 @@ class DatasetBalancer:
         if self.strategy == "tabrep":
             logger.info(f"Training TabRep-Flow model on minority class (Class 1, N={n_1}) to synthesize {deficit} samples...")
             minority_features = train_df[train_df[target_col] == 1].drop(columns=[target_col]).copy()
+            effective_device = "cpu" if not self.enable_gpu else self.device
 
             self.diffusion_model_ = TabRepDiffusionModel(
                 num_timesteps=self.timesteps,
@@ -124,7 +247,7 @@ class DatasetBalancer:
                 activation=self.activation,
                 architecture=self.architecture,
                 snap_discrete_levels=self.snap_discrete_levels,
-                device=self.device,
+                device=effective_device,
                 random_state=self.random_state,
             )
             self.diffusion_model_.fit(
@@ -167,29 +290,15 @@ class DatasetBalancer:
                 f"Exact Memorization = {summary['exact_copy_rate_pct']:.1f}%"
             )
 
-            assert_synthetic_validity(minority_features, synthetic_samples)
-
-            synthetic_samples[target_col] = 1
-            synthetic_samples["is_synthetic"] = 1
-
-            train_df_real = train_df.copy()
-            train_df_real["is_synthetic"] = 0
-
-            balanced_df = pd.concat([train_df_real, synthetic_samples], axis=0, ignore_index=True)
-            balanced_df = balanced_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
+            assert_synthetic_validity(minority_features, synthetic_samples, precomputed_summary=summary)
+            balanced_df = self._append_and_shuffle(train_df, synthetic_samples, target_col)
 
         elif self.strategy in ("smote", "smote_nc"):
-            import numpy as np
             from imblearn.over_sampling import SMOTE, SMOTENC
 
             X_raw = train_df.drop(columns=[target_col]).copy()
             y_raw = train_df[target_col].astype(int).copy()
-            if categorization is not None:
-                resolved_cats = [c for c in categorization.nominal_cols if c in X_raw.columns]
-            elif cat_cols is not None:
-                resolved_cats = [c for c in cat_cols if c in X_raw.columns]
-            else:
-                resolved_cats = [c for c in X_raw.columns if not np.issubdtype(X_raw[c].dtype, np.number)]
+            resolved_cats = self._resolve_nominal_cols(X_raw, categorization, cat_cols)
 
             cat_indices = [X_raw.columns.get_loc(c) for c in resolved_cats]
             effective_k = min(self.k_neighbors, max(1, n_1 - 1))
@@ -231,7 +340,6 @@ class DatasetBalancer:
             balanced_df = X_res_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
 
         elif self.strategy == "ctgan":
-            import numpy as np
             import random as _py_random
             import torch
             from sdv.metadata import Metadata
@@ -244,15 +352,7 @@ class DatasetBalancer:
                 torch.cuda.manual_seed_all(self.random_state)
 
             minority_features = train_df[train_df[target_col] == 1].drop(columns=[target_col]).copy()
-            if categorization is not None:
-                resolved_cats = [c for c in categorization.nominal_cols if c in minority_features.columns]
-            elif cat_cols is not None:
-                resolved_cats = [c for c in cat_cols if c in minority_features.columns]
-            else:
-                resolved_cats = [
-                    c for c in minority_features.columns
-                    if not np.issubdtype(minority_features[c].dtype, np.number)
-                ]
+            resolved_cats = self._resolve_nominal_cols(minority_features, categorization, cat_cols)
 
             columns_meta = {}
             for c in minority_features.columns:
@@ -290,7 +390,7 @@ class DatasetBalancer:
             # SDV 2.x expects {table_name: DataFrame}; handle SDV 1.x DataFrame fallback cleanly
             try:
                 synthesizer.fit({"pisa_minority": minority_features})
-            except Exception:
+            except (TypeError, ValueError, KeyError):
                 synthesizer.fit(minority_features)
             raw_sampled = synthesizer.sample(num_rows=deficit)
             if isinstance(raw_sampled, dict):
@@ -301,26 +401,22 @@ class DatasetBalancer:
             for c in resolved_cats:
                 synthetic_samples[c] = synthetic_samples[c].astype(str)
 
-            synthetic_samples[target_col] = 1
-            synthetic_samples["is_synthetic"] = 1
-
-            train_df_real = train_df.copy()
-            train_df_real["is_synthetic"] = 0
-
-            balanced_df = pd.concat([train_df_real, synthetic_samples], axis=0, ignore_index=True)
-            balanced_df = balanced_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
+            balanced_df = self._append_and_shuffle(train_df, synthetic_samples, target_col)
 
         elif self.strategy == "random_oversample":
             logger.info(f"Applying Random Oversampling to Class 1 (+{deficit} samples)...")
-            minority_df = train_df[train_df[target_col] == 1].sample(n=deficit, replace=True, random_state=self.random_state)
-            minority_df["is_synthetic"] = 1
-            train_df_real = train_df.copy()
-            train_df_real["is_synthetic"] = 0
-            balanced_df = pd.concat([train_df_real, minority_df], axis=0, ignore_index=True)
-            balanced_df = balanced_df.sample(frac=1.0, random_state=self.random_state).reset_index(drop=True)
+            minority_df = (
+                train_df[train_df[target_col] == 1]
+                .drop(columns=[target_col])
+                .sample(n=deficit, replace=True, random_state=self.random_state)
+                .copy()
+            )
+            balanced_df = self._append_and_shuffle(train_df, minority_df, target_col)
 
         else:
             raise ValueError(f"Unsupported balancing strategy: {self.strategy}")
+
+        self._validate_balanced_output(balanced_df, train_df, target_col)
 
         new_counts = balanced_df[target_col].value_counts().to_dict()
         logger.info(f"Balanced dataset ready: Class 0: {new_counts.get(0, 0)}, Class 1: {new_counts.get(1, 0)}")
@@ -328,7 +424,110 @@ class DatasetBalancer:
         if output_path is not None:
             out_file = Path(output_path)
             out_file.parent.mkdir(parents=True, exist_ok=True)
-            balanced_df.to_parquet(out_file, index=False)
-            logger.info(f"Saved balanced dataset to: {out_file}")
+            tmp_file = out_file.with_suffix(out_file.suffix + ".tmp")
+            balanced_df.to_parquet(tmp_file, index=False)
+            os.replace(tmp_file, out_file)
+
+            sidecar_path = self._cache_sidecar_path(out_file)
+            sidecar_tmp = Path(f"{sidecar_path}.tmp")
+            sidecar_tmp.write_text(json.dumps(expected_fp, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(sidecar_tmp, sidecar_path)
+            logger.info(f"Saved balanced dataset to: {out_file} (sidecar: {sidecar_path.name})")
 
         return balanced_df
+
+
+def balance_fold_data(
+    X_tr: pd.DataFrame,
+    y_tr: pd.Series,
+    strategy: str = "tabrep",
+    random_state: int = 42,
+    categorization: Optional[Any] = None,
+    cat_cols: Optional[List[str]] = None,
+    num_cols: Optional[List[str]] = None,
+    discrete_cols: Optional[List[str]] = None,
+    diffusion_config: Optional[Dict[str, Any]] = None,
+    device: Optional[str] = None,
+    return_synthetic_only: bool = False,
+) -> Tuple[pd.DataFrame, pd.Series]:
+    """
+    Balances a single training fold to a 1:1 ratio strictly using X_tr[y_tr == 1].
+    Supports 'tabrep' (Official TabRep-Flow) and 'random_oversample'.
+    When `return_synthetic_only=True`, returns only the newly synthesized minority rows
+    so callers can preserve OOF encoding parity on real rows.
+    """
+    n_0 = int((y_tr == 0).sum())
+    n_1 = int((y_tr == 1).sum())
+    if n_1 == 0:
+        raise ValueError("Cannot balance fold: minority class (1) has 0 samples.")
+    deficit = n_0 - n_1
+    if deficit <= 0:
+        if return_synthetic_only:
+            return X_tr.iloc[:0].copy(), y_tr.iloc[:0].astype(int).copy()
+        return X_tr.copy(), y_tr.copy()
+
+    strat = strategy.lower()
+    if strat == "tabrep":
+        cfg = diffusion_config or {}
+        net_cfg = cfg.get("network", {}) if "network" in cfg else cfg
+        tr_cfg = cfg.get("training", {}) if "training" in cfg else cfg
+
+        balancer = DatasetBalancer(
+            strategy="tabrep",
+            epochs=tr_cfg.get("cv_epochs", tr_cfg.get("epochs", 500)),
+            batch_size=tr_cfg.get("batch_size", 512),
+            lr=tr_cfg.get("learning_rate", 0.001),
+            weight_decay=tr_cfg.get("weight_decay", 5e-4),
+            timesteps=tr_cfg.get("timesteps", 50),
+            hidden_dims=net_cfg.get("hidden_dims", [1024, 2048, 2048, 1024]),
+            dim_t=net_cfg.get("dim_t", 1024),
+            dropout=net_cfg.get("dropout", 0.0),
+            activation=net_cfg.get("activation", "relu"),
+            architecture=net_cfg.get("architecture", "tabrep_mlp"),
+            snap_discrete_levels=cfg.get("snap_discrete_levels", True),
+            lr_scheduler_factor=tr_cfg.get("lr_scheduler_factor", 0.9),
+            lr_scheduler_patience=tr_cfg.get("lr_scheduler_patience", 30),
+            solver=tr_cfg.get("solver", "heun"),
+            device=device,
+            random_state=random_state,
+        )
+        fold_train = X_tr.copy()
+        fold_train["target"] = y_tr.values
+
+        if categorization is None and cat_cols is None and num_cols is None:
+            num_cols = [c for c in X_tr.columns if np.issubdtype(X_tr[c].dtype, np.number)]
+            cat_cols = [c for c in X_tr.columns if c not in num_cols]
+
+        balanced_fold = balancer.balance_training_data(
+            train_df=fold_train,
+            target_col="target",
+            output_path=None,
+            cat_cols=cat_cols,
+            num_cols=num_cols,
+            discrete_cols=discrete_cols,
+            categorization=categorization,
+            save_diagnostics=False,
+        )
+        drop_cols = [c for c in ["target", "is_synthetic"] if c in balanced_fold.columns]
+        if return_synthetic_only:
+            syn_rows = balanced_fold[balanced_fold["is_synthetic"] == 1]
+            X_syn = syn_rows.drop(columns=drop_cols).reset_index(drop=True)
+            y_syn = syn_rows["target"].astype(int).reset_index(drop=True)
+            return X_syn, y_syn
+        X_bal = balanced_fold.drop(columns=drop_cols)
+        y_bal = balanced_fold["target"].astype(int)
+        return X_bal, y_bal
+
+    elif strat == "random_oversample":
+        minority_idx = y_tr[y_tr == 1].index
+        sampled_idx = np.random.RandomState(random_state).choice(minority_idx, size=deficit, replace=True)
+        X_syn = X_tr.loc[sampled_idx]
+        y_syn = y_tr.loc[sampled_idx]
+        if return_synthetic_only:
+            return X_syn.reset_index(drop=True), y_syn.astype(int).reset_index(drop=True)
+        X_bal = pd.concat([X_tr, X_syn], axis=0).reset_index(drop=True)
+        y_bal = pd.concat([y_tr, y_syn], axis=0).reset_index(drop=True)
+        return X_bal, y_bal
+
+    else:
+        raise ValueError(f"Unsupported fold balancing strategy: {strategy}")

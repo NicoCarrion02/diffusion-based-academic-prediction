@@ -17,9 +17,8 @@ import numpy as np
 import pandas as pd
 from sklearn.feature_selection import mutual_info_classif, VarianceThreshold
 from sklearn.ensemble import ExtraTreesClassifier
-from src.features.cleaner import categorize_pisa_features
+from src.features.cleaner import _assert_no_leakage_columns, categorize_pisa_features
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
 
 # Key PISA domain variables widely established in educational research
@@ -70,6 +69,8 @@ class FeatureSelector:
         - 'hybrid_importance' (default): supervised MI + ExtraTrees + Domain Anchors.
         - 'domain_anchors': strictly label-independent predefined PISA anchor subset.
         """
+        _assert_no_leakage_columns(X.columns, allow_meta=False)
+
         if metadata_explorer is None:
             from src.data.metadata_explorer import PISAMetadataExplorer
             metadata_explorer = PISAMetadataExplorer()
@@ -104,30 +105,71 @@ class FeatureSelector:
             raise ValueError("FeatureSelector(method='hybrid_importance') requires target Series y.")
 
         cat_cols = reg.nominal_cols
+        cont_cols = reg.continuous_cols
+        ord_cols = reg.ordinal_discrete_cols
         num_cols = reg.numerical_cols
 
-        X_num_imp = X_curr[num_cols].fillna(X_curr[num_cols].median()) if num_cols else pd.DataFrame(index=X_curr.index)
-        X_cat_encoded = pd.DataFrame(index=X_curr.index)
+        # Impute continuous features by median and ordinal/binary discrete features by mode
+        num_parts = []
+        if cont_cols:
+            cont_imp = X_curr[cont_cols].fillna(X_curr[cont_cols].median()).fillna(0.0)
+            num_parts.append(cont_imp)
+        if ord_cols:
+            ord_data = {}
+            for col in ord_cols:
+                modes = X_curr[col].mode(dropna=True)
+                fill_val = modes.iloc[0] if len(modes) > 0 else 0.0
+                ord_data[col] = X_curr[col].fillna(fill_val)
+            num_parts.append(pd.DataFrame(ord_data, index=X_curr.index))
+
+        X_num_imp = pd.concat(num_parts, axis=1)[num_cols] if num_parts else pd.DataFrame(index=X_curr.index)
+
+        # Apply VarianceThreshold strictly to numerical columns
+        kept_num_cols: List[str] = list(num_cols)
+        if num_cols:
+            var_selector = VarianceThreshold(threshold=self.variance_threshold)
+            try:
+                var_selector.fit(X_num_imp)
+                kept_num_cols = X_num_imp.columns[var_selector.get_support()].tolist()
+            except Exception as e:
+                logger.warning(f"Numerical variance threshold skipped due to: {e}")
+
+        # Filter nominal columns by mode frequency (scale-invariant alternative to VarianceThreshold)
+        kept_cat_cols: List[str] = []
+        cat_data = {}
+        max_mode_freq = 1.0 - self.variance_threshold
         for col in cat_cols:
-            X_cat_encoded[col] = pd.factorize(X_curr[col].fillna("MISSING"))[0]
+            filled_s = X_curr[col].fillna("MISSING").astype(str)
+            vc = filled_s.value_counts(normalize=True)
+            if len(vc) >= 2 and float(vc.iloc[0]) <= max_mode_freq:
+                kept_cat_cols.append(col)
+                cat_data[col] = pd.factorize(filled_s)[0]
+        X_cat_encoded = pd.DataFrame(cat_data, index=X_curr.index)
 
-        X_numeric_all = pd.concat([X_num_imp, X_cat_encoded], axis=1)
+        X_numeric_all = pd.concat(
+            [X_num_imp[kept_num_cols] if kept_num_cols else pd.DataFrame(index=X_curr.index), X_cat_encoded],
+            axis=1,
+        )
+        if X_numeric_all.shape[1] == 0:
+            raise ValueError("No features remained after variance and mode-frequency filtering.")
 
-        var_selector = VarianceThreshold(threshold=self.variance_threshold)
-        try:
-            var_selector.fit(X_numeric_all)
-            kept_var_cols = X_numeric_all.columns[var_selector.get_support()].tolist()
-            X_numeric_all = X_numeric_all[kept_var_cols]
-            logger.info(f"Features after variance threshold ({self.variance_threshold}): {len(kept_var_cols)}")
-        except Exception as e:
-            logger.warning(f"Variance threshold skipped due to: {e}")
+        logger.info(
+            f"Features after variance/mode-frequency filter (threshold={self.variance_threshold}): "
+            f"{X_numeric_all.shape[1]} ({len(kept_num_cols)} numerical, {len(kept_cat_cols)} nominal)"
+        )
 
         logger.info("Computing Mutual Information scores...")
-        discrete_set = set(reg.nominal_cols + reg.ordinal_discrete_cols)
+        discrete_set = set(kept_cat_cols + [c for c in ord_cols if c in kept_num_cols])
         discrete_mask = np.array([col in discrete_set for col in X_numeric_all.columns])
 
+        # Encode discrete ordinal/binary columns as integer category codes for exact discrete MI
+        X_mi = X_numeric_all.copy()
+        for col in ord_cols:
+            if col in X_mi.columns:
+                X_mi[col] = pd.factorize(X_mi[col])[0]
+
         mi_scores = mutual_info_classif(
-            X_numeric_all,
+            X_mi,
             y,
             discrete_features=discrete_mask,
             random_state=self.random_state,
@@ -154,18 +196,20 @@ class FeatureSelector:
         self.feature_scores_ = scores_df
 
         top_candidates = scores_df["feature"].tolist()
-        candidate_pool = set()
+        score_rank = {feat: idx for idx, feat in enumerate(top_candidates)}
 
-        for anchor in DOMAIN_ANCHORS:
-            if anchor in X_numeric_all.columns:
-                candidate_pool.add(anchor)
+        present_anchors = sorted(
+            [a for a in DOMAIN_ANCHORS if a in score_rank],
+            key=lambda f: score_rank[f],
+        )
+        selected_set = set(present_anchors[: self.target_k])
 
         for feat in top_candidates:
-            candidate_pool.add(feat)
-            if len(candidate_pool) >= self.target_k:
+            if len(selected_set) >= self.target_k:
                 break
+            selected_set.add(feat)
 
-        sorted_selected_df = scores_df[scores_df["feature"].isin(candidate_pool)].sort_values(
+        sorted_selected_df = scores_df[scores_df["feature"].isin(selected_set)].sort_values(
             by="hybrid_score", ascending=False
         )
         self.selected_features_ = sorted_selected_df["feature"].tolist()[: self.target_k]
@@ -192,6 +236,8 @@ class FeatureSelector:
 
     def save_scores(self, output_path: str = "outputs/tables/feature_selection_scores.csv") -> Path:
         """Save feature importance scores to CSV."""
+        if not self.selected_features_ or self.feature_scores_.empty:
+            raise ValueError("FeatureSelector is not fitted yet; cannot save scores.")
         path = Path(output_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self.feature_scores_.to_csv(path, index=False)

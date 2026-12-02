@@ -1,6 +1,5 @@
 FROM pytorch/pytorch:2.2.0-cuda12.1-cudnn8-runtime
 
-LABEL maintainer="Nicolas Carrion <ncarriong@estud.usfq.edu.ec>"
 LABEL description="Diffusion-Based Academic Performance Prediction (PISA 2022)"
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -19,10 +18,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install
+# Copy requirements and install (preserve base image CUDA PyTorch wheels)
 COPY requirements.txt /workspace/requirements.txt
 RUN pip install --upgrade pip setuptools wheel && \
-    pip install -r /workspace/requirements.txt
+    grep -Ev '^(torch|torchvision|torchaudio)([=<>!~]|$)' /workspace/requirements.txt > /tmp/requirements-docker.txt && \
+    pip install -r /tmp/requirements-docker.txt && \
+    rm -f /tmp/requirements-docker.txt
 
 # Copy source code, configuration, and unit tests
 COPY configs/ /workspace/configs/
