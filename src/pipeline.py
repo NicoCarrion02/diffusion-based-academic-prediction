@@ -342,7 +342,6 @@ class MasterPipeline:
         m_row["tuning_source"] = tuning_source
         m_row["is_cv_selected_champion"] = bool(is_champion)
 
-        # C25 (Option A): append inner-fold threshold-tuned F1 & Recall alongside fixed-0.50 metrics
         y_pred_tuned = (np.asarray(y_prob, dtype=np.float64) >= float(optimal_threshold)).astype(int)
         tuned_m = compute_binary_metrics(y_test.values, y_pred_tuned, y_prob)
         m_row["optimal_threshold"] = round(float(optimal_threshold), 4)
@@ -382,7 +381,6 @@ class MasterPipeline:
         seed = int(self.config["execution"]["seed"])
         use_gpu = bool(self.config["execution"].get("use_gpu", True))
 
-        # C20: Isolate manual runs under outputs/{tables,figures}/manual/ to protect canonical auto artifacts
         base_table_dir = Path(self.config["outputs"]["tables_dir"])
         base_fig_dir = Path(self.config["outputs"]["figures_dir"])
         if resolved_mode == "manual":
@@ -414,7 +412,7 @@ class MasterPipeline:
             classifier_cfgs["tabpfn"]["device"] = "cpu"
 
         # ------------------------------------------------------------------
-        # Stage 6A: Leakage-Free Nested CV on full `train.parquet` ONLY
+        # Step 6A: Leakage-Free Nested CV on full `train.parquet` ONLY
         # ------------------------------------------------------------------
         train_raw_df = pd.read_parquet(self.config["data"]["train_parquet"])
         y_train_full = train_raw_df["target"].astype(int)
@@ -477,7 +475,7 @@ class MasterPipeline:
         selection_df = nested_out["selection_df"]
 
         # ------------------------------------------------------------------
-        # Stage 6B: Final 100%-Train Refit & Single Vaulted Test Evaluation
+        # Step 6B: Final 100%-Train Refit & Single Vaulted Test Evaluation
         # ------------------------------------------------------------------
         processed_dir = Path(self.config["data"]["processed_dir"])
         train_sel_path = processed_dir / "train_selected.parquet"
@@ -519,7 +517,6 @@ class MasterPipeline:
             cat_reg = categorize_pisa_features(X_train_unbal, self.explorer)
             self.cat_registry_ = cat_reg
 
-        # C05 Alt A: Fit FeatureEncoderScaler on observed training rows with OOF balanced-row parity
         encoder_real = FeatureEncoderScaler(
             categorical_strategy=enc_cfg["categorical_strategy"],
             scaler_type=prep_cfg["scaler"],
@@ -541,7 +538,6 @@ class MasterPipeline:
 
         set_seed(seed)
 
-        # Determine holdout model list: in auto mode, also benchmark zero-shot TabPFNv3 on holdout if authenticated
         holdout_models = list(tuner.selected_models)
         if resolved_mode == "auto" and "tabpfn" not in holdout_models:
             if is_tabpfn_available(require_token=True):
@@ -599,8 +595,6 @@ class MasterPipeline:
                 trained_objects[(m_key, reg_key)] = clf_obj
                 preds_store[(m_key, reg_key)] = (y_pred, y_prob)
 
-        # Classic oversampling baselines (SMOTE-NC & CTGAN) for benchmark_results.csv
-        # and pairwise statistical tests (kept separate from primary ROC/PR, CM, and TreeSHAP figures)
         base_os_cfg = self.model_cfg.get("baseline_oversamplers", {})
         if (
             bool(base_os_cfg.get("enabled", True))
@@ -632,7 +626,7 @@ class MasterPipeline:
         res_df = format_metrics_table(results, output_path=str(bench_csv))
 
         # ------------------------------------------------------------------
-        # Stage 6C: Independent Vaulted Test-Set Statistical Inference
+        # Step 6C: Independent Vaulted Test-Set Statistical Inference
         # (Exact McNemar + Paired Stratified Bootstrap + Paired Wilcoxon)
         # ------------------------------------------------------------------
         self._save_holdout_statistical_tables(
@@ -644,7 +638,7 @@ class MasterPipeline:
         )
 
         # ------------------------------------------------------------------
-        # Stage 6D: Figures & Champion Tree SHAP Explainability
+        # Step 6D: Figures & Champion Tree SHAP Explainability
         # ------------------------------------------------------------------
         fig_dir.mkdir(parents=True, exist_ok=True)
         if models_curves:
@@ -654,7 +648,7 @@ class MasterPipeline:
         if rf_importances is not None:
             plot_feature_importances(rf_importances, top_n=20, output_path=str(fig_dir / "feature_importance.png"))
 
-        logger.info("--- Stage 6E: Exact TreeExplainer SHAP on Nested-CV Champion Tree Model ---")
+        logger.info("--- Step 6E: Exact TreeExplainer SHAP on Nested-CV Champion Tree Model ---")
         tree_shap_values = None
         tree_shap_label = "TreeSHAP"
         try:
@@ -693,7 +687,7 @@ class MasterPipeline:
             logger.warning(f"SHAP explanation generation notice: {e}")
 
         # ------------------------------------------------------------------
-        # Stage 6F (I02 Opt-In): Cached Two-Tier PermutationExplainer for TabPFNv3
+        # Step 6F (I02 Opt-In): Cached Two-Tier PermutationExplainer for TabPFNv3
         # ------------------------------------------------------------------
         tp_shap_cfg = self.model_cfg.get("explainability", {}).get("tabpfn_shap", {})
         run_tabpfn_shap = bool(enable_tabpfn_shap) or bool(tp_shap_cfg.get("enabled", False))
@@ -829,7 +823,6 @@ class MasterPipeline:
             and len(self.explorer.dictionary) > 0
         )
 
-        # 1. FeatureSelector strictly on 80% inner training split
         sel_inner = FeatureSelector(
             target_k=min(int(feat_sel_cfg["target_k"]), X_in_tr_raw.shape[1]),
             max_missing_ratio=float(feat_sel_cfg["max_missing_ratio"]),
@@ -842,7 +835,6 @@ class MasterPipeline:
         X_in_val_sel = sel_inner.transform(X_in_val_raw)
         inner_cat = categorize_pisa_features(X_in_tr_sel, self.explorer) if has_meta else None
 
-        # 2. NativeImputer strictly on 80% inner training split
         imp_inner = NativeImputer(
             categorization=inner_cat,
             numerical_strategy=prep_cfg.get("numerical_imputer", "median"),
@@ -851,7 +843,6 @@ class MasterPipeline:
         X_in_tr_imp = imp_inner.fit_transform(X_in_tr_sel)
         X_in_val_imp = imp_inner.transform(X_in_val_sel)
 
-        # 3. Oversampler strictly on 80% inner training split
         inner_tr_df = X_in_tr_imp.copy()
         inner_tr_df["target"] = y_in_tr.values
         inner_balancer = self._build_baseline_balancer(strategy=strategy, seed=seed + 101)
@@ -867,7 +858,6 @@ class MasterPipeline:
         X_in_syn_imp = syn_inner[list(X_in_tr_imp.columns)].reset_index(drop=True)
         y_in_syn = syn_inner["target"].astype(int).reset_index(drop=True)
 
-        # 4. FeatureEncoderScaler with C05 Alt A OOF balanced-row parity
         enc_inner = FeatureEncoderScaler(
             categorical_strategy=enc_cfg["categorical_strategy"],
             scaler_type=prep_cfg["scaler"],
