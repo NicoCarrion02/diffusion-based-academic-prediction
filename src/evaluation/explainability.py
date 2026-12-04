@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -115,11 +116,44 @@ def select_contrastive_student_indices(
     return cases
 
 
+def _log_shap_baseline_prior(
+    shap_exp: shap.Explanation,
+    model_label: str = "Model",
+    regime: Optional[str] = None,
+) -> None:
+    """Log SHAP expected baseline E[f(x)] and explicit class-prior alignment for the explained champion."""
+    try:
+        base_vals = np.asarray(shap_exp.base_values, dtype=np.float64)
+        mean_base = float(np.mean(base_vals))
+    except Exception:
+        return
+
+    reg_norm = str(regime).strip().lower() if regime else ""
+    if reg_norm == "unbalanced":
+        prior_note = "Unbalanced regime (E[f(x)] aligned with true ~33.1% Class-1 prior)"
+    elif reg_norm == "balanced":
+        prior_note = "TabRep Balanced regime (E[f(x)] shifted toward ~50.0% balanced training prior)"
+    else:
+        prior_note = f"regime={regime or 'unspecified'}"
+
+    if 0.0 <= mean_base <= 1.0:
+        logger.info(
+            f"[SHAP Baseline | {model_label}] E[f(x)]={mean_base:.4f} (probability scale) | {prior_note}"
+        )
+    else:
+        p_base = float(1.0 / (1.0 + np.exp(-np.clip(mean_base, -50.0, 50.0))))
+        logger.info(
+            f"[SHAP Baseline | {model_label}] E[f(x)]={mean_base:+.4f} log-odds (sigmoid={p_base:.4f}) | {prior_note}"
+        )
+
+
 def compute_shap_explanations(
     model,
     X: Union[pd.DataFrame, np.ndarray],
     feature_names: Optional[List[str]] = None,
     display_data: Optional[Union[pd.DataFrame, np.ndarray]] = None,
+    model_label: str = "TreeModel",
+    regime: Optional[str] = None,
 ) -> Tuple[shap.TreeExplainer, shap.Explanation]:
     """
     Computes SHAP explanations using TreeExplainer for tree-based models (XGBoost, LightGBM, RF).
@@ -130,6 +164,8 @@ def compute_shap_explanations(
         feature_names: Optional list of column names if X is np.ndarray.
         display_data: Optional unscaled/unencoded feature matrix aligned to X for human-readable
             waterfall plot feature labels.
+        model_label: Display label used in E[f(x)] baseline logging.
+        regime: Optional training regime ('unbalanced' or 'balanced') for prior-alignment logging.
 
     Returns:
         Tuple of (explainer, shap_values Explanation object).
@@ -141,13 +177,13 @@ def compute_shap_explanations(
     explainer = shap.TreeExplainer(model)
     shap_values = explainer(X_df)
 
-    # Extract Class 1 explanation for binary classifiers
     if len(shap_values.shape) == 3 and shap_values.shape[-1] == 2:
         shap_values = shap_values[:, :, 1]
 
     if disp_arr is not None:
         shap_values.display_data = disp_arr
 
+    _log_shap_baseline_prior(shap_values, model_label=model_label, regime=regime)
     logger.info(f"SHAP explanations computed successfully (shape: {shap_values.shape}).")
     return explainer, shap_values
 
@@ -168,6 +204,8 @@ def compute_permutation_shap_explanations(
     random_state: int = 42,
     cache_path: Optional[Union[str, Path]] = None,
     force: bool = False,
+    model_label: str = "TabPFNv3",
+    regime: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Opt-in cached two-tier PermutationExplainer for model-agnostic explanations (e.g., TabPFNv3):
@@ -189,7 +227,6 @@ def compute_permutation_shap_explanations(
     eff_wf_evals = max(int(waterfall_max_evals), min_req_evals)
     eff_batch = max(1, int(batch_size))
 
-    # Deterministic stratified eval subsample indices
     rng = np.random.RandomState(int(random_state))
     if eff_eval == len(X_eval_df):
         eval_indices = np.arange(len(X_eval_df), dtype=int)
@@ -225,7 +262,6 @@ def compute_permutation_shap_explanations(
     }
     fp_str = json.dumps(fp_payload, sort_keys=True)
 
-    # Cache hit check
     if cache_path is not None and not force:
         cpath = Path(cache_path)
         if cpath.exists():
@@ -251,6 +287,7 @@ def compute_permutation_shap_explanations(
                                 feature_names=cols,
                             )
                         logger.info(f"Loaded cached PermutationExplainer SHAP attributions from: {cpath}")
+                        _log_shap_baseline_prior(global_exp, model_label=model_label, regime=regime)
                         return {
                             "global_explanation": global_exp,
                             "eval_indices": eval_indices,
@@ -265,17 +302,30 @@ def compute_permutation_shap_explanations(
     bg_arr = X_bg_df.iloc[bg_indices].to_numpy(dtype=np.float32)
     eval_sub_arr = X_eval_df.iloc[eval_indices].to_numpy(dtype=np.float32)
 
+    progress_state = {"rows": 0, "t0": time.monotonic(), "last_log": time.monotonic()}
+
     def _batched_predict_proba_class1(X_mat: np.ndarray) -> np.ndarray:
         arr32 = np.asarray(X_mat, dtype=np.float32)
         if arr32.ndim == 1:
             arr32 = arr32.reshape(1, -1)
         if len(arr32) <= eff_batch:
-            return np.asarray(model.predict_proba(arr32), dtype=np.float64)[:, 1]
-        parts = [
-            np.asarray(model.predict_proba(arr32[s : s + eff_batch]), dtype=np.float64)[:, 1]
-            for s in range(0, len(arr32), eff_batch)
-        ]
-        return np.concatenate(parts, axis=0)
+            out = np.asarray(model.predict_proba(arr32), dtype=np.float64)[:, 1]
+        else:
+            parts = [
+                np.asarray(model.predict_proba(arr32[s : s + eff_batch]), dtype=np.float64)[:, 1]
+                for s in range(0, len(arr32), eff_batch)
+            ]
+            out = np.concatenate(parts, axis=0)
+        progress_state["rows"] += len(arr32)
+        now = time.monotonic()
+        if now - progress_state["last_log"] >= 30.0:
+            elapsed = max(now - progress_state["t0"], 1e-6)
+            logger.info(
+                f"PermutationExplainer progress: {progress_state['rows']:,} masked rows scored "
+                f"({elapsed:.0f}s elapsed, {progress_state['rows'] / elapsed:.1f} rows/s)"
+            )
+            progress_state["last_log"] = now
+        return out
 
     logger.info(
         f"Running Tier-1 PermutationExplainer (N_eval={eff_eval}, N_bg={eff_bg}, "
@@ -290,6 +340,7 @@ def compute_permutation_shap_explanations(
     global_exp = explainer(eval_sub_arr, max_evals=eff_global_evals, silent=True)
     if disp_full is not None:
         global_exp.display_data = disp_full[eval_indices]
+    _log_shap_baseline_prior(global_exp, model_label=model_label, regime=regime)
 
     wf_exp = None
     if waterfall_cases:

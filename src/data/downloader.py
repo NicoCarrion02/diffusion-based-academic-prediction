@@ -57,7 +57,6 @@ def extract_zip(
     with zipfile.ZipFile(zip_path, "r") as zip_ref:
         namelist = zip_ref.namelist()
 
-        # 1. Extract SAS7BDAT dataset
         data_matches = [name for name in namelist if name.upper().endswith(".SAS7BDAT")]
         if not data_matches:
             raise FileNotFoundError(f"No .SAS7BDAT file found in archive {zip_path}")
@@ -69,7 +68,6 @@ def extract_zip(
         if extracted_data_path != target_data_path and extracted_data_path.exists():
             extracted_data_path.replace(target_data_path)
 
-        # 2. Extract FORMAT.SAS file (mandatory for metadata-driven schema & missing codes)
         format_matches = [name for name in namelist if name.upper().endswith(".FORMAT.SAS") or name.upper().endswith(".SAS")]
         if not format_matches:
             raise FileNotFoundError(f"No .FORMAT.SAS file found in archive {zip_path}")
@@ -114,7 +112,6 @@ def ensure_raw_dataset(
     format_path = raw_path / sas_format_filename
     zip_path = raw_path / zip_filename
 
-    # Case 1: Both SAS data and format files already exist and have valid sizes
     data_valid = sas_path.exists() and sas_path.stat().st_size > 100 * 1024 * 1024
     format_valid = format_path.exists() and format_path.stat().st_size > 10 * 1024
 
@@ -125,7 +122,6 @@ def ensure_raw_dataset(
         )
         return sas_path
 
-    # Case 2: Valid cached ZIP archive exists (used on missing files or --force re-extraction)
     if not force_download and zip_path.exists():
         if zip_path.stat().st_size > 50 * 1024 * 1024 and zipfile.is_zipfile(zip_path):
             logger.info(f"Valid archive found at {zip_path}. Extracting data and format files...")
@@ -133,7 +129,6 @@ def ensure_raw_dataset(
             return sas_path
         logger.warning(f"Cached archive at {zip_path} is incomplete or corrupted; re-downloading from OECD.")
 
-    # Case 3: Download student zip and extract
     logger.info(f"Downloading PISA 2022 Student Questionnaire from official OECD source: {download_url}")
     download_file(download_url, zip_path)
     extract_zip(zip_path, raw_path, sas_filename, sas_format_filename)

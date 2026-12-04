@@ -150,7 +150,6 @@ class TabRepContinuousEncoder:
             f"{len(self.cat_cols)} nominal categorical features."
         )
 
-        # Official TabRep numerical representation: QuantileTransformer -> N(0, 1)
         self.discrete_levels = {}
         if self.num_cols:
             num_vals = _assert_finite_numerical(df, self.num_cols, context="fit")
@@ -164,17 +163,15 @@ class TabRepContinuousEncoder:
             )
             self.quantile_transformer.fit(num_vals)
 
-            # Dataset-specific PISA adaptation: record valid domain levels for ordinal/binary scales
             if self.snap_discrete_levels:
                 target_discrete = [c for c in resolved_disc if c in self.num_cols]
                 for col in target_discrete:
                     self.discrete_levels[col] = np.sort(df[col].dropna().unique())
                 logger.info(
-                    f"[PISA Adaptation] Configured {len(self.discrete_levels)} discrete ordinal/binary "
+                    f"Configured {len(self.discrete_levels)} discrete ordinal/binary "
                     f"features for post-inversion domain snapping."
                 )
 
-        # Official CatConverter vocabulary indexing (include 'MISSING' explicitly when nulls exist)
         self.category_sizes = []
         self.cat_mappings = {}
         for col in self.cat_cols:

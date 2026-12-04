@@ -8,9 +8,8 @@ from .plots import (
 )
 from .statistical_tests import (
     holm_bonferroni_adjust,
-    nadeau_bengio_ttest,
-    compute_paired_cv_inference_table,
-    compute_holdout_statistical_tests,
+    compute_holdout_two_test_pair,
+    compute_holdout_two_test_blocks,
 )
 from .tuning import (
     SplitArtifact,
@@ -40,9 +39,8 @@ __all__ = [
     "plot_confusion_matrices",
     "plot_feature_importances",
     "holm_bonferroni_adjust",
-    "nadeau_bengio_ttest",
-    "compute_paired_cv_inference_table",
-    "compute_holdout_statistical_tests",
+    "compute_holdout_two_test_pair",
+    "compute_holdout_two_test_blocks",
     "SplitArtifact",
     "NestedFoldCacheManager",
     "NestedModelTunerSelector",

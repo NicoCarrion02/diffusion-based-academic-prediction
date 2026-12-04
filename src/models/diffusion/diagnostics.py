@@ -136,7 +136,6 @@ def compute_distribution_metrics(
 
     feature_metrics_df = pd.DataFrame(per_feature_records, columns=_FEATURE_METRICS_COLUMNS)
 
-    # Pairwise Pearson correlation difference computed strictly on numerical features
     num_cols = [
         c for c in feature_names
         if np.issubdtype(real_df[c].dtype, np.number) and np.issubdtype(synth_df[c].dtype, np.number)
@@ -152,9 +151,6 @@ def compute_distribution_metrics(
         corr_frobenius = 0.0
         corr_mae = 0.0
 
-    # Full-reference chunked mixed nearest-neighbor distance for memorization audit
-    # (standardized mean-imputed numerical sqeuclidean + nominal Hamming mismatch count
-    # evaluated against 100% of real_df)
     if len(real_df) > 0 and len(synth_df) > 0 and (len(num_cols) > 0 or len(nom_cols) > 0):
         real_num_scaled: Optional[np.ndarray] = None
         synth_num_scaled: Optional[np.ndarray] = None
@@ -417,7 +413,6 @@ def assert_synthetic_validity(
     Quality gate: Validates that synthetic data adheres to statistical bounds.
     Raises ValueError if generation failed or produced pathological values.
     """
-    # 1. Null and Infinite checks
     if synth_df.isna().sum().sum() > 0:
         raise ValueError("Synthetic generation produced NaN values!")
     if np.isinf(synth_df.select_dtypes(include=[np.number]).values).sum() > 0:

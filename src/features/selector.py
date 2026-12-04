@@ -21,22 +21,21 @@ from src.features.cleaner import _assert_no_leakage_columns, categorize_pisa_fea
 
 logger = logging.getLogger(__name__)
 
-# Key PISA domain variables widely established in educational research
 DOMAIN_ANCHORS = [
-    "ESCS",       # Index of economic, social and cultural status
-    "HOMEPOS",    # Home possessions
-    "ICTRES",     # ICT resources at home
-    "ST004D01T",  # Student gender
-    "ANXMAT",     # Mathematics anxiety
-    "BELONG",     # Sense of belonging to school
-    "DISCLIM",    # Disciplinary climate in mathematics
-    "TEACHSUP",   # Teacher support in mathematics
-    "MATHMOT",    # Mathematics motivation
-    "MATHEFF",    # Mathematics self-efficacy
-    "FAMSUP",     # Family support
-    "REPEAT",     # Grade repetition
-    "IMMIG",      # Immigration status
-    "LANGN",      # Language spoken at home
+    "ESCS",
+    "HOMEPOS",
+    "ICTRES",
+    "ST004D01T",
+    "ANXMAT",
+    "BELONG",
+    "DISCLIM",
+    "TEACHSUP",
+    "MATHMOT",
+    "MATHEFF",
+    "FAMSUP",
+    "REPEAT",
+    "IMMIG",
+    "LANGN",
 ]
 
 
@@ -109,7 +108,6 @@ class FeatureSelector:
         ord_cols = reg.ordinal_discrete_cols
         num_cols = reg.numerical_cols
 
-        # Impute continuous features by median and ordinal/binary discrete features by mode
         num_parts = []
         if cont_cols:
             cont_imp = X_curr[cont_cols].fillna(X_curr[cont_cols].median()).fillna(0.0)
@@ -124,7 +122,6 @@ class FeatureSelector:
 
         X_num_imp = pd.concat(num_parts, axis=1)[num_cols] if num_parts else pd.DataFrame(index=X_curr.index)
 
-        # Apply VarianceThreshold strictly to numerical columns
         kept_num_cols: List[str] = list(num_cols)
         if num_cols:
             var_selector = VarianceThreshold(threshold=self.variance_threshold)
@@ -134,7 +131,6 @@ class FeatureSelector:
             except Exception as e:
                 logger.warning(f"Numerical variance threshold skipped due to: {e}")
 
-        # Filter nominal columns by mode frequency (scale-invariant alternative to VarianceThreshold)
         kept_cat_cols: List[str] = []
         cat_data = {}
         max_mode_freq = 1.0 - self.variance_threshold
@@ -162,7 +158,6 @@ class FeatureSelector:
         discrete_set = set(kept_cat_cols + [c for c in ord_cols if c in kept_num_cols])
         discrete_mask = np.array([col in discrete_set for col in X_numeric_all.columns])
 
-        # Encode discrete ordinal/binary columns as integer category codes for exact discrete MI
         X_mi = X_numeric_all.copy()
         for col in ord_cols:
             if col in X_mi.columns:

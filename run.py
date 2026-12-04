@@ -62,7 +62,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Prediction of Student Academic Performance Using Diffusion Models (PISA 2022)"
     )
 
-    # 1. Execution Flow Controls
     flow_group = parser.add_argument_group("Execution Flow Controls")
     flow_group.add_argument(
         "--step",
@@ -82,7 +81,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Force re-download of the raw OECD PISA 2022 ZIP archive even when a cached ZIP exists",
     )
 
-    # 2. Pipeline Configuration Paths
     config_group = parser.add_argument_group("Pipeline Configuration Paths")
     config_group.add_argument(
         "--config",
@@ -103,7 +101,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to models configuration file",
     )
 
-    # 3. Benchmark & Model Tuning Options
     tuning_group = parser.add_argument_group("Benchmark & Model Tuning Options")
     tuning_group.add_argument(
         "--mode",

@@ -388,11 +388,20 @@ class DatasetBalancer:
                 verbose=False,
             )
             # SDV 2.x expects {table_name: DataFrame}; handle SDV 1.x DataFrame fallback cleanly
-            try:
-                synthesizer.fit({"pisa_minority": minority_features})
-            except (TypeError, ValueError, KeyError):
-                synthesizer.fit(minority_features)
-            raw_sampled = synthesizer.sample(num_rows=deficit)
+            # Keep CTGAN's DataTransformer in-process so joblib does not spawn PyTorch workers
+            import gc
+            from joblib import parallel_backend
+
+            with parallel_backend("threading", n_jobs=1):
+                try:
+                    synthesizer.fit({"pisa_minority": minority_features})
+                except (TypeError, ValueError, KeyError):
+                    synthesizer.fit(minority_features)
+                raw_sampled = synthesizer.sample(num_rows=deficit)
+            del synthesizer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             if isinstance(raw_sampled, dict):
                 synthetic_samples = next(iter(raw_sampled.values()))
             else:

@@ -14,7 +14,6 @@ from sklearn.metrics import roc_curve, auc, precision_recall_curve, average_prec
 
 logger = logging.getLogger(__name__)
 
-# Style settings
 plt.style.use("seaborn-v0_8-whitegrid" if "seaborn-v0_8-whitegrid" in plt.style.available else "default")
 plt.rcParams["font.family"] = "sans-serif"
 plt.rcParams["font.size"] = 11

@@ -298,7 +298,6 @@ class PISAMetadataExplorer:
             if fmt_name:
                 fdef = format_defs.get(fmt_name) or format_defs.get(clean_fmt) or format_defs.get("$" + clean_fmt)
 
-            # Determine official variable type
             if col_upper.startswith("PV"):
                 var_type = "plausible_value"
             elif col_upper.startswith("W_") or "SENWT" in col_upper:
@@ -310,10 +309,8 @@ class PISAMetadataExplorer:
             elif col_upper == "GRADE":
                 var_type = "ordinal"
             elif fdef is not None and fdef["is_missing_only"]:
-                # Formats like TEACHSUPF, STUBMIF, WB156Q01HAF that only mark missing codes for continuous scales
                 var_type = "continuous_scale"
             elif fdef is not None and len(fdef["categories"]) > 0:
-                # Categorical with defined substantive categories
                 cats = fdef["categories"]
                 n_cats = len(cats)
                 if n_cats == 2:
@@ -352,7 +349,6 @@ class PISAMetadataExplorer:
 
         self.dictionary = dictionary
 
-        # Save to cache atomically
         cache_file = Path(self.cache_path)
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         temp_cache = cache_file.with_suffix(cache_file.suffix + ".tmp")

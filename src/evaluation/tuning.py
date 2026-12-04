@@ -1,26 +1,9 @@
 """
-Nested Cross-Validation Hyperparameter Optimization and Model Selection.
-
-Protocol Specification:
-1. Test-Set Isolation:
-   All feature selection, imputation, TabRep generative balancing, target encoding,
-   hyperparameter optimization, and champion model selection operate within
-   `train.parquet`. The held-out `test.parquet` cohort is evaluated once after tuning.
-
-2. Intra-Split Feature Selection & Real-Cohort Target Encoding:
-   Every outer and inner training split independently fits:
-     FeatureSelector -> NativeImputer -> DatasetBalancer (TabRep-Flow) -> FeatureEncoderScaler(real).
-   Fitting `FeatureEncoderScaler` on observed training rows preserves empirical class priors
-   and prevents synthetic category-frequency distortion.
-
-3. Nested Cross-Validation Separation of Tuning and Model Selection:
-   - Inner split(s) inside `D_outer_tr_k` optimize hyperparameters `theta_hat_k` via Optuna TPE
-     (with baseline configuration enqueued as Trial 0).
-   - Outer split `k` refits `M(theta_hat_k)` on `D_outer_tr_k` and evaluates on `D_outer_val_k`.
-   - Model/regime ranking (`auto` or `manual` mode) and Nadeau-Bengio variance-corrected
-     paired t-tests are computed from outer-fold validation scores.
+Nested Cross-Validation hyperparameter optimization and model selection.
+All preprocessing, generative balancing, tuning, and ranking run strictly inside `train.parquet`.
 """
 
+import gc
 import hashlib
 import json
 import logging
@@ -36,7 +19,6 @@ from sklearn.metrics import balanced_accuracy_score, f1_score
 from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
 
 from src.evaluation.metrics import compute_binary_metrics
-from src.evaluation.statistical_tests import compute_paired_cv_inference_table, holm_bonferroni_adjust
 from src.models.diffusion.balancer import balance_fold_data
 from src.features.cleaner import categorize_pisa_features
 from src.features.preprocessor import FeatureEncoderScaler, NativeImputer
@@ -85,14 +67,6 @@ REGIME_DISPLAY_NAMES: Dict[str, str] = {
     "balanced": "TabRep Balanced",
     "smote_nc": "SMOTE-NC Balanced",
     "ctgan": "CTGAN Balanced",
-}
-
-STAT_METRIC_LABELS: Dict[str, str] = {
-    "roc_auc": "ROC-AUC",
-    "pr_auc": "PR-AUC",
-    "f1_high_performing": "F1 (High Performing)",
-    "recall_high_performing": "Recall (High Performing)",
-    "balanced_accuracy": "Balanced Accuracy",
 }
 
 
@@ -372,7 +346,6 @@ class NestedFoldCacheManager:
         else:
             X_syn_imp, y_syn = None, None
 
-        # Fit FeatureEncoderScaler on observed split training rows with OOF parity across regimes
         enc = FeatureEncoderScaler(
             categorical_strategy=self.categorical_strategy,
             scaler_type=self.scaler_type,
@@ -436,7 +409,6 @@ class NestedModelTunerSelector:
         n_trials_override: Optional[int] = None,
         evaluate_tabpfn_cv: bool = False,
         classifier_configs: Optional[Dict[str, Dict[str, Any]]] = None,
-        tabpfn_tuning_grid: Optional[Dict[str, List[Any]]] = None,
         random_state: int = 42,
     ):
         if mode not in ("auto", "manual"):
@@ -458,20 +430,13 @@ class NestedModelTunerSelector:
         self.outer_cv_folds = int(outer_cv_folds)
         self.inner_cv_folds = int(inner_cv_folds)
         self.inner_val_ratio = float(inner_val_ratio)
-        self.n_trials_by_model = dict(n_trials_by_model or {"random_forest": 20, "xgboost": 25, "tabpfn": 20})
+        self.n_trials_by_model = dict(n_trials_by_model or {"random_forest": 20, "xgboost": 25, "tabpfn": 0})
         self.n_trials_override = n_trials_override
         self.evaluate_tabpfn_cv = bool(evaluate_tabpfn_cv)
         self.classifier_configs = classifier_configs or {}
-        self.tabpfn_tuning_grid = tabpfn_tuning_grid or {
-            "n_estimators": [1, 2, 4],
-            "softmax_temperature": [0.75, 0.85, 0.90, 1.00, 1.10],
-            "average_before_softmax": [False, True],
-        }
         self.random_state = int(random_state)
         self.selected_models = self._resolve_candidate_models(selected_models)
-
-        # Caching raw TabPFN logits per (split_id, regime, max_n_estimators, seed, frozen_cfg)
-        self._tabpfn_logits_cache: Dict[Tuple[str, str, int, int, str], Tuple[Any, np.ndarray]] = {}
+        self._tabpfn_logits_cache: Dict[Tuple[str, str, int, int, str], np.ndarray] = {}
 
     def _resolve_candidate_models(self, requested: Optional[List[str]]) -> List[str]:
         valid = {"random_forest", "xgboost", "tabpfn"}
@@ -489,7 +454,6 @@ class NestedModelTunerSelector:
                 )
             return models
 
-        # Automatic mode
         if requested:
             models = [m.strip().lower() for m in requested]
         else:
@@ -614,8 +578,7 @@ class NestedModelTunerSelector:
 
         if model_name == "tabpfn":
             base_cfg = dict(self.classifier_configs.get("tabpfn", {}))
-            grid_ests = [int(k) for k in self.tabpfn_tuning_grid.get("n_estimators", [1, 2, 4])]
-            max_est = max([int(params.get("n_estimators", 4)), int(base_cfg.get("n_estimators", 4))] + grid_ests)
+            max_est = max(int(params.get("n_estimators", 4)), int(base_cfg.get("n_estimators", 4)))
             frozen_cfg = json.dumps(base_cfg, sort_keys=True, default=str)
             cache_key = (split.split_id, regime, max_est, int(seed), frozen_cfg)
 
@@ -626,12 +589,21 @@ class NestedModelTunerSelector:
                 clf = build_tabpfn_classifier(**clf_init)
                 clf.fit(X_tr.values.astype(np.float32), y_tr.values.astype(int))
                 raw_logits = predict_tabpfn_raw_logits(clf, X_val.values.astype(np.float32))
-                self._tabpfn_logits_cache[cache_key] = (clf, raw_logits)
+                self._tabpfn_logits_cache[cache_key] = raw_logits
+                del clf
+                gc.collect()
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
             else:
-                clf, raw_logits = self._tabpfn_logits_cache[cache_key]
+                raw_logits = self._tabpfn_logits_cache[cache_key]
 
             return tabpfn_logits_to_probs(
-                clf,
+                None,
                 raw_logits,
                 n_estimators=int(params.get("n_estimators", 4)),
                 softmax_temperature=float(params.get("softmax_temperature", 0.9)),
@@ -664,11 +636,11 @@ class NestedModelTunerSelector:
         """Tune hyperparameters strictly on inner split(s), returning (best_params, best_inner_score, n_trials_run)."""
         baseline_params = self._get_baseline_params(model_name)
 
-        n_trials = (
-            int(self.n_trials_override)
-            if self.n_trials_override is not None
-            else int(self.n_trials_by_model.get(model_name, 20))
-        )
+        if model_name == "tabpfn":
+            n_trials = 0
+        else:
+            configured_trials = int(self.n_trials_by_model.get(model_name, 20))
+            n_trials = int(self.n_trials_override) if self.n_trials_override is not None else configured_trials
 
         if self.strategy == "none" or n_trials <= 0 or len(inner_splits) == 0:
             if not inner_splits:
@@ -679,48 +651,7 @@ class NestedModelTunerSelector:
                 ]
                 for idx, sp in enumerate(inner_splits)
             ]
-            return baseline_params, float(np.mean(scores)), 1
-
-        if model_name == "tabpfn":
-            # Exact grid evaluation over single-pass raw logits (decoupled from baseline n_estimators)
-            est_grid = [int(k) for k in self.tabpfn_tuning_grid.get("n_estimators", [1, 2, 4])]
-            if not est_grid:
-                est_grid = [int(baseline_params.get("n_estimators", 4))]
-            temp_grid = [float(t) for t in self.tabpfn_tuning_grid.get("softmax_temperature", [0.75, 0.85, 0.90, 1.0, 1.1])]
-            avg_grid = [bool(a) for a in self.tabpfn_tuning_grid.get("average_before_softmax", [False, True])]
-
-            candidates: List[Dict[str, Any]] = [baseline_params]
-            for n_est in est_grid:
-                for temp in temp_grid:
-                    for avg_b in avg_grid:
-                        cand = {
-                            "n_estimators": n_est,
-                            "softmax_temperature": temp,
-                            "average_before_softmax": avg_b,
-                            "balance_probabilities": False,
-                        }
-                        if cand not in candidates:
-                            candidates.append(cand)
-
-            if n_trials is not None and n_trials < len(candidates):
-                limit = max(1, int(n_trials))
-                rest = list(candidates[1:])
-                rng = np.random.RandomState(int(study_seed))
-                perm = rng.permutation(len(rest))
-                candidates = [candidates[0]] + [rest[int(i)] for i in perm[: limit - 1]]
-
-            best_cand = baseline_params
-            best_score = -np.inf
-            for cand in candidates:
-                cand_scores = [
-                    self.evaluate_params_on_split(model_name, regime, cand, sp, study_seed + idx)[self.primary_metric]
-                    for idx, sp in enumerate(inner_splits)
-                ]
-                mean_score = float(np.mean(cand_scores))
-                if mean_score > best_score:
-                    best_score = mean_score
-                    best_cand = cand
-            return best_cand, best_score, len(candidates)
+            return baseline_params, float(np.mean(scores)), 0
 
         import warnings
         import optuna
@@ -896,8 +827,6 @@ class NestedModelTunerSelector:
             "candidates": {},
         }
 
-        # Store outer fold metric vectors per (model_name, regime) for Nadeau-Bengio inference
-        outer_metric_vectors: Dict[Tuple[str, str], Dict[str, List[float]]] = {}
         canonical_params_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
         optimal_thresholds_map: Dict[Tuple[str, str], float] = {}
 
@@ -916,19 +845,23 @@ class NestedModelTunerSelector:
                 for k_idx, outer_sp in enumerate(outer_splits):
                     fold_num = k_idx + 1
                     study_seed = self.random_state + 1000 * fold_num + (17 if reg_name == "balanced" else 0)
+                    active_inner = (
+                        inner_splits_by_outer[k_idx][:1]
+                        if model_name == "tabpfn"
+                        else inner_splits_by_outer[k_idx]
+                    )
                     best_k, best_inner_val, n_trials_run = self._optimize_on_inner_splits(
                         model_name=model_name,
                         regime=reg_name,
-                        inner_splits=inner_splits_by_outer[k_idx],
+                        inner_splits=active_inner,
                         study_seed=study_seed,
                     )
                     fold_best_params.append(best_k)
 
-                    # C25 (Option A): fit decision threshold strictly on inner validation split(s)
-                    if inner_splits_by_outer[k_idx]:
+                    if active_inner:
                         inner_y_parts: List[np.ndarray] = []
                         inner_p_parts: List[np.ndarray] = []
-                        for i_idx, sp_in in enumerate(inner_splits_by_outer[k_idx]):
+                        for i_idx, sp_in in enumerate(active_inner):
                             p_in = self._predict_proba_on_split(
                                 model_name, reg_name, best_k, sp_in, study_seed + i_idx
                             )
@@ -943,7 +876,6 @@ class NestedModelTunerSelector:
                     else:
                         fold_opt_thresholds.append(0.50)
 
-                    # Refit M(theta_hat_k) on full D_outer_tr_k and score ONCE on untouched D_outer_val_k
                     outer_m = self.evaluate_params_on_split(
                         model_name=model_name,
                         regime=reg_name,
@@ -985,7 +917,6 @@ class NestedModelTunerSelector:
 
                 metric_keys = list(outer_fold_metrics[0].keys())
                 vec_dict = {mk: [fm[mk] for fm in outer_fold_metrics] for mk in metric_keys}
-                outer_metric_vectors[(model_name, reg_name)] = vec_dict
 
                 ddof = 1 if len(outer_fold_metrics) > 1 else 0
                 summary_entry: Dict[str, Any] = {
@@ -1024,7 +955,6 @@ class NestedModelTunerSelector:
                     f"Deploy params: {canonical_params}"
                 )
 
-        # Rank all candidates strictly by outer-fold Nested CV primary_metric + tie_breakers
         sort_cols = [f"mean_{m}" for m in ([self.primary_metric] + self.tie_breakers)]
         selection_df = pd.DataFrame(selection_rows).sort_values(by=sort_cols, ascending=False).reset_index(drop=True)
         selection_df["rank"] = np.arange(1, len(selection_df) + 1)
@@ -1044,42 +974,44 @@ class NestedModelTunerSelector:
             "canonical_deploy_params": canonical_params_map[champ_key],
         }
 
-        # Paired Nadeau-Bengio CV inference whenever both regimes were evaluated
-        stat_frames: List[pd.DataFrame] = []
-        if "unbalanced" in regimes and "balanced" in regimes and len(outer_splits) >= 2:
-            n_tr_fold = len(outer_splits[-1].y_tr_unbal)
-            n_val_fold = len(outer_splits[-1].y_val)
-            for model_name in self.selected_models:
-                u_vec = outer_metric_vectors[(model_name, "unbalanced")]
-                b_vec = outer_metric_vectors[(model_name, "balanced")]
-                u_named = {label: u_vec[key] for key, label in STAT_METRIC_LABELS.items() if key in u_vec}
-                b_named = {label: b_vec[key] for key, label in STAT_METRIC_LABELS.items() if key in b_vec}
-                df_m = compute_paired_cv_inference_table(
-                    model_display_name=MODEL_DISPLAY_NAMES[model_name],
-                    unbal_scores=u_named,
-                    bal_scores=b_named,
-                    n_train=n_tr_fold,
-                    n_val=n_val_fold,
-                    output_path=None,
-                )
-                stat_frames.append(df_m)
-
-        stat_df = pd.concat(stat_frames, ignore_index=True) if stat_frames else pd.DataFrame()
-        if not stat_df.empty and "p_value_nadeau_bengio" in stat_df.columns:
-            holm_all = holm_bonferroni_adjust(stat_df["p_value_nadeau_bengio"].to_numpy(dtype=np.float64))
-            stat_df["p_value_nadeau_bengio_holm"] = holm_all
-            stat_df["significant_nadeau_bengio_holm_05"] = np.where(np.isfinite(holm_all), holm_all < 0.05, False)
         tuning_df = pd.DataFrame(tuning_rows)
+
+        hp_rows: List[Dict[str, Any]] = []
+        for _, sel_r in selection_df.iterrows():
+            mk = str(sel_r["model_key"])
+            rg = str(sel_r["regime"])
+            c_params = canonical_params_map[(mk, rg)]
+            if mk == "tabpfn":
+                t_proto = "fixed_in_context"
+            elif self.strategy == "none":
+                t_proto = "config_default"
+            else:
+                t_proto = f"nested_cv_{self.strategy}_{self.outer_cv_folds}x{self.inner_cv_folds}"
+            hp_summary = ", ".join(f"{k}={v}" for k, v in sorted(c_params.items()))
+            hp_rows.append({
+                "rank": int(sel_r["rank"]),
+                "is_cv_champion": bool(sel_r["is_selected_champion"]),
+                "model_key": mk,
+                "model": sel_r["model"],
+                "regime": REGIME_DISPLAY_NAMES.get(rg, rg),
+                "candidate": sel_r["candidate"],
+                "tuning_protocol": t_proto,
+                "median_optimal_threshold": float(sel_r["median_optimal_threshold"]),
+                "nested_cv_mean_primary": float(sel_r[f"mean_{self.primary_metric}"]),
+                "nested_cv_std_primary": float(sel_r[f"std_{self.primary_metric}"]),
+                "hyperparameters_summary": hp_summary,
+                "hyperparameters_json": json.dumps(c_params, sort_keys=True),
+            })
+        final_hp_df = pd.DataFrame(hp_rows)
 
         if output_tables_dir is not None:
             out_dir = Path(output_tables_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             tuning_df.to_csv(out_dir / "hyperparameter_tuning_summary.csv", index=False)
             selection_df.to_csv(out_dir / "cv_model_selection_results.csv", index=False)
+            final_hp_df.to_csv(out_dir / "final_hyperparameters.csv", index=False)
             with open(out_dir / "best_hyperparameters.json", "w", encoding="utf-8") as f:
                 json.dump(best_hyperparams_payload, f, indent=2, default=str)
-            if not stat_df.empty:
-                stat_df.to_csv(out_dir / "statistical_significance.csv", index=False)
             logger.info(
                 f"Persisted Nested CV artifacts to {out_dir} | Champion: {champion_row['candidate']} "
                 f"({self.primary_metric}={champion_row[f'mean_{self.primary_metric}']:.4f})"
@@ -1091,7 +1023,7 @@ class NestedModelTunerSelector:
             "optimal_thresholds_map": optimal_thresholds_map,
             "selection_df": selection_df,
             "tuning_df": tuning_df,
-            "statistical_df": stat_df,
+            "final_hyperparameters_df": final_hp_df,
             "best_hyperparameters": best_hyperparams_payload,
         }
 

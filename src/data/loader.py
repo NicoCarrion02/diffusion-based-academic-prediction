@@ -99,7 +99,6 @@ def prepare_train_test_data(
             return pd.read_parquet(train_path), pd.read_parquet(test_path)
         raise FileNotFoundError(f"Interim parquet file not found at: {parquet_file}")
 
-    # Resolve metadata and Parquet schema BEFORE reading any rows so non-analytical columns are never loaded
     if metadata_explorer is None:
         metadata_explorer = PISAMetadataExplorer()
 
@@ -161,7 +160,6 @@ def prepare_train_test_data(
         raise ValueError(f"No rows found for country_code='{country_code}' in {parquet_file}.")
     logger.info(f"Filtered {country_code} data: {df.shape[0]} rows, {df.shape[1]} projected columns.")
 
-    # Filter null and format-declared SAS missing codes on target_col prior to binarizing
     valid_mask = df[target_col].notnull()
     target_missing_codes = metadata_explorer.get_missing_codes(target_col)
     if target_missing_codes:
@@ -175,7 +173,6 @@ def prepare_train_test_data(
 
     df["target"] = (df[target_col] >= threshold).astype(int)
 
-    # Explicitly drop target_col regardless of whether it was categorized as PV or analytical
     if target_col in df.columns:
         df.drop(columns=[target_col], inplace=True)
 

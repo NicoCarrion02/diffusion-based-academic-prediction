@@ -11,7 +11,6 @@ services:
       - ./configs:/workspace/configs
       - ./src:/workspace/src
       - ./run.py:/workspace/run.py
-      - ./tests:/workspace/tests
     env_file:
       - path: .env
         required: false
