@@ -319,27 +319,126 @@
           }
         ]
       }
+    },
+    "tabpfn": {
+      "unbalanced": {
+        "canonical_deploy_params": {
+          "n_estimators": 4,
+          "softmax_temperature": 0.9,
+          "average_before_softmax": false,
+          "balance_probabilities": false
+        },
+        "consensus_cv_primary_score": NaN,
+        "nested_outer_mean_primary": 0.7039573943859543,
+        "nested_outer_std_primary": 0.014187311062500742,
+        "median_optimal_threshold": 0.29,
+        "per_outer_fold_optimal_thresholds": [
+          0.45,
+          0.27,
+          0.28,
+          0.39,
+          0.29
+        ],
+        "per_outer_fold_inner_best_params": [
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          }
+        ]
+      },
+      "balanced": {
+        "canonical_deploy_params": {
+          "n_estimators": 4,
+          "softmax_temperature": 0.9,
+          "average_before_softmax": false,
+          "balance_probabilities": false
+        },
+        "consensus_cv_primary_score": NaN,
+        "nested_outer_mean_primary": 0.692552107513835,
+        "nested_outer_std_primary": 0.019209427084114588,
+        "median_optimal_threshold": 0.29,
+        "per_outer_fold_optimal_thresholds": [
+          0.46,
+          0.29,
+          0.27,
+          0.27,
+          0.3
+        ],
+        "per_outer_fold_inner_best_params": [
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          },
+          {
+            "n_estimators": 4,
+            "softmax_temperature": 0.9,
+            "average_before_softmax": false,
+            "balance_probabilities": false
+          }
+        ]
+      }
     }
   },
   "champion": {
-    "model_key": "xgboost",
-    "model": "XGBoost",
-    "regime": "balanced",
-    "candidate": "XGBoost (TabRep Balanced)",
+    "model_key": "tabpfn",
+    "model": "TabPFNv3",
+    "regime": "unbalanced",
+    "candidate": "TabPFNv3 (Unbalanced)",
     "primary_metric": "f1_high_performing",
-    "nested_outer_mean_primary": 0.6958772574775172,
-    "nested_outer_std_primary": 0.015055007147273307,
-    "median_optimal_threshold": 0.4,
+    "nested_outer_mean_primary": 0.7039573943859543,
+    "nested_outer_std_primary": 0.014187311062500742,
+    "median_optimal_threshold": 0.29,
     "canonical_deploy_params": {
-      "n_estimators": 450,
-      "max_depth": 5,
-      "learning_rate": 0.03279152225624966,
-      "min_child_weight": 14,
-      "subsample": 0.6592215136905316,
-      "colsample_bytree": 0.509384269855544,
-      "gamma": 2.8889696295117044,
-      "reg_alpha": 0.005230446290097173,
-      "reg_lambda": 1.3798281984192968
+      "n_estimators": 4,
+      "softmax_temperature": 0.9,
+      "average_before_softmax": false,
+      "balance_probabilities": false
     }
   }
 }
