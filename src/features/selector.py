@@ -22,20 +22,20 @@ from src.features.cleaner import _assert_no_leakage_columns, categorize_pisa_fea
 logger = logging.getLogger(__name__)
 
 DOMAIN_ANCHORS = [
-    "ESCS",
-    "HOMEPOS",
-    "ICTRES",
-    "ST004D01T",
-    "ANXMAT",
-    "BELONG",
-    "DISCLIM",
-    "TEACHSUP",
-    "MATHMOT",
-    "MATHEFF",
-    "FAMSUP",
-    "REPEAT",
-    "IMMIG",
-    "LANGN",
+    "ESCS",         # Index of economic, social and cultural status
+    "HOMEPOS",      # Home possessions (WLE)
+    "ICTRES",       # ICT Resources (WLE)
+    "ST004D01T",    # Student (Standardized) Gender
+    "ANXMAT",       # Mathematics Anxiety (WLE)
+    "BELONG",       # Sense of belonging (WLE)
+    "DISCLIM",      # Disciplinary climate in mathematics (WLE)
+    "TEACHSUP",     # Mathematics Teacher Support (WLE)
+    "MATHMOT",      # Motivation to do well in mathematics
+    "MATHEFF",      # Mathematics self-efficacy: formal and applied mathematics - response options reversed in 2022 (WLE)
+    "FAMSUP",       # Family support (WLE)
+    "REPEAT",       # Grade repetition
+    "IMMIG",        # Index on immigrant background (OECD definition)
+    "LANGN",        # Language spoken at home
 ]
 
 
